@@ -145,6 +145,20 @@ app/src/main/assets/models/
 	- `endpointing_update silenceMs=<ms>`
 	- `endpointing_mode mode=<default|high_confidence|fast>`
 
+## Speculative FAST TTS (2026-02-15)
+- **Goal:** reduce perceived latency by pre-synthesizing likely FAST local responses during partial transcript streaming.
+- **Behavior:** when partial routing is FAST at high confidence and partial length is sufficient, orchestrator starts TTS stream early and reuses it if final intent/response match.
+- **Safety:** speculation is canceled on mismatch, FULL fallback, barge-in, and stop.
+- **Settings UI:** configurable in `SettingsScreen` under routing tuning (enable toggle + confidence + min partial chars), including reset-to-default wiring.
+- **Settings keys:**
+	- `routing_fast_speculative_enabled`
+	- `routing_fast_speculative_min_confidence`
+	- `routing_fast_speculative_min_partial_chars`
+- **Debug markers:**
+	- `fast_speculation_start ...`
+	- `fast_speculation_reuse ...`
+	- `fast_speculation_clear reason=...`
+
 ## Wake-Word Reliability Hardening (2026-02-15)
 - **Double-check trigger gate:** wake trigger now requires consecutive hot frames (route-profile controlled) instead of a single smoothed-threshold crossing.
 - **Noisy-environment thresholding:** detection threshold is temporarily increased in louder conditions (based on per-chunk RMS dB) to reduce false accepts.

@@ -60,6 +60,12 @@ class VoiceLoopOrchestrator(
     private val tag: String = "VoiceLoopOrchestrator",
 ) {
 
+    private data class FastSpeculation(
+        val detectedIntent: String?,
+        val responseText: String,
+        val stream: TtsStreamingClient.TtsStream,
+    )
+
     sealed class State {
         data object Idle : State()
         data class Listening(val partialTranscript: String = "") : State()
@@ -105,6 +111,7 @@ class VoiceLoopOrchestrator(
     private var mainJob: Job? = null
     private var activeTurnJob: Job? = null
     private var currentEndpointingSilenceMs: Long = -1L
+    private var activeFastSpeculation: FastSpeculation? = null
 
     private var lastActivityForKeys: FragmentActivity? = null
 
@@ -137,7 +144,64 @@ class VoiceLoopOrchestrator(
                     shouldPrewarm = false,
                 )
                 prewarmedForCurrentUtterance = false
+                clearFastSpeculation(reason = "set-listening")
                 _state.value = State.Listening(partialTranscript = "")
+            }
+
+            fun maybeStartFastSpeculation(
+                partialText: String,
+                decision: RoutingDecision,
+            ) {
+                val cfg = RoutingSettings.load(routingPrefs)
+                if (!cfg.fastSpeculativeEnabled) {
+                    clearFastSpeculation(reason = "disabled")
+                    return
+                }
+
+                val normalized = partialText.trim()
+                val canSpeculate =
+                    decision.path == RoutingPath.FAST &&
+                        decision.confidence >= cfg.fastSpeculativeMinConfidence &&
+                        normalized.length >= cfg.fastSpeculativeMinPartialChars
+
+                if (!canSpeculate) {
+                    return
+                }
+
+                val local = fastPathResponder.tryRespond(
+                    transcript = normalized,
+                    detectedIntent = decision.detectedIntent,
+                )?.trim().orEmpty()
+
+                if (local.isBlank()) return
+
+                val existing = activeFastSpeculation
+                if (existing != null &&
+                    existing.responseText == local &&
+                    existing.detectedIntent == decision.detectedIntent
+                ) {
+                    return
+                }
+
+                val openAiKey = cachedOpenAiApiKey ?: return
+                clearFastSpeculation(reason = "replace")
+
+                val stream = ttsClient.startSynthesizeOpusStream(
+                    text = local,
+                    openAiApiKey = openAiKey,
+                    scope = this@VoiceLoopOrchestrator.scope,
+                )
+
+                activeFastSpeculation = FastSpeculation(
+                    detectedIntent = decision.detectedIntent,
+                    responseText = local,
+                    stream = stream,
+                )
+
+                Log.d(
+                    tag,
+                    "fast_speculation_start intent=${decision.detectedIntent} confidence=${decision.confidence} partialChars=${normalized.length}",
+                )
             }
 
             fun applyEndpointingSilence(
@@ -231,6 +295,7 @@ class VoiceLoopOrchestrator(
                         )
                         partialRoutingDecision = decision
                         maybeApplyAdaptiveEndpointing(partial.toString(), decision)
+                        maybeStartFastSpeculation(partial.toString(), decision)
                         if (decision.shouldPrewarm && !prewarmedForCurrentUtterance) {
                             prewarmedForCurrentUtterance = true
                             connectionManager.prewarm()
@@ -315,6 +380,7 @@ class VoiceLoopOrchestrator(
 
     fun stop() {
         interruptActiveTurn(reason = "orchestrator-stop")
+        clearFastSpeculation(reason = "orchestrator-stop")
 
         try {
             mainJob?.cancel()
@@ -337,6 +403,8 @@ class VoiceLoopOrchestrator(
     }
 
     private fun interruptActiveTurn(reason: String) {
+        clearFastSpeculation(reason = reason)
+
         val job = activeTurnJob
         if (job?.isActive == true) {
             try {
@@ -437,6 +505,25 @@ class VoiceLoopOrchestrator(
             )
 
             if (!local.isNullOrBlank()) {
+                val speculation = activeFastSpeculation
+                if (speculation != null &&
+                    speculation.responseText == local &&
+                    speculation.detectedIntent == routingDecision.detectedIntent
+                ) {
+                    Log.d(
+                        tag,
+                        "fast_speculation_reuse intent=${routingDecision.detectedIntent} confidence=${routingDecision.confidence}",
+                    )
+                    activeFastSpeculation = null
+                    playAssistantTextFromStream(
+                        transcript = transcript,
+                        assistantText = local,
+                        stream = speculation.stream,
+                    )
+                    return
+                }
+
+                clearFastSpeculation(reason = "fast-direct")
                 Log.d(tag, "route_selected path=FAST intent=${routingDecision.detectedIntent} confidence=${routingDecision.confidence}")
                 playAssistantText(transcript = transcript, assistantText = local)
                 return
@@ -449,6 +536,8 @@ class VoiceLoopOrchestrator(
                 "route_fallback reason=low_fast_confidence confidence=${routingDecision.confidence} threshold=$fastPathMinConfidence intent=${routingDecision.detectedIntent}",
             )
         }
+
+        clearFastSpeculation(reason = "full-path")
 
         Log.d(tag, "route_selected path=FULL intent=${routingDecision.detectedIntent} confidence=${routingDecision.confidence}")
 
@@ -675,6 +764,53 @@ class VoiceLoopOrchestrator(
         } catch (t: Throwable) {
             Log.w(tag, "onTurnCompleted failed", t)
         }
+    }
+
+    private suspend fun playAssistantTextFromStream(
+        transcript: String,
+        assistantText: String,
+        stream: TtsStreamingClient.TtsStream,
+    ) {
+        val text = assistantText.trim()
+        if (text.isBlank()) return
+
+        coroutineScope {
+            val item = androidx.media3.common.MediaItem.Builder()
+                .setUri(stream.mediaItemUri)
+                .setMimeType(stream.mimeType)
+                .build()
+
+            playbackManager.beginQueue(mimeType = stream.mimeType, autoPlay = true)
+            playbackManager.enqueue(item)
+
+            playbackManager.awaitFirstPlaying()
+            _state.value = State.Speaking(finalTranscript = transcript)
+
+            stream.job.join()
+            playbackManager.awaitPlaylistEnded()
+        }
+
+        conversationTurns.addLast(ConversationTurn(role = "user", content = transcript))
+        conversationTurns.addLast(ConversationTurn(role = "assistant", content = text))
+        while (conversationTurns.size > 10) conversationTurns.removeFirst()
+
+        try {
+            onTurnCompleted?.invoke(transcript, text)
+        } catch (t: Throwable) {
+            Log.w(tag, "onTurnCompleted failed", t)
+        }
+    }
+
+    private fun clearFastSpeculation(reason: String) {
+        val speculation = activeFastSpeculation ?: return
+        activeFastSpeculation = null
+
+        try {
+            speculation.stream.job.cancel(CancellationException("fast-speculation-$reason"))
+        } catch (_: Throwable) {
+        }
+
+        Log.d(tag, "fast_speculation_clear reason=$reason")
     }
 
     /**

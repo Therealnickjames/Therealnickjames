@@ -33,6 +33,10 @@ object RoutingSettings {
     const val KEY_ENDPOINTING_HIGH_CONFIDENCE_SILENCE_MS = "routing_endpointing_high_confidence_silence_ms"
     const val KEY_ENDPOINTING_DEFAULT_SILENCE_MS = "routing_endpointing_default_silence_ms"
 
+    const val KEY_FAST_SPECULATIVE_ENABLED = "routing_fast_speculative_enabled"
+    const val KEY_FAST_SPECULATIVE_MIN_CONFIDENCE = "routing_fast_speculative_min_confidence"
+    const val KEY_FAST_SPECULATIVE_MIN_PARTIAL_CHARS = "routing_fast_speculative_min_partial_chars"
+
     data class Config(
         val fastPathMinConfidence: Float,
         val fastTimeEnabled: Boolean,
@@ -56,6 +60,9 @@ object RoutingSettings {
         val endpointingFastSilenceMs: Long,
         val endpointingHighConfidenceSilenceMs: Long,
         val endpointingDefaultSilenceMs: Long,
+        val fastSpeculativeEnabled: Boolean,
+        val fastSpeculativeMinConfidence: Float,
+        val fastSpeculativeMinPartialChars: Int,
     )
 
     val DEFAULT = Config(
@@ -81,6 +88,9 @@ object RoutingSettings {
         endpointingFastSilenceMs = 500L,
         endpointingHighConfidenceSilenceMs = 700L,
         endpointingDefaultSilenceMs = 1_000L,
+        fastSpeculativeEnabled = true,
+        fastSpeculativeMinConfidence = 0.90f,
+        fastSpeculativeMinPartialChars = 14,
     )
 
     fun prefs(context: Context): SharedPreferences {
@@ -143,6 +153,18 @@ object RoutingSettings {
                 KEY_ENDPOINTING_DEFAULT_SILENCE_MS,
                 DEFAULT.endpointingDefaultSilenceMs,
             ).coerceIn(300L, 2500L),
+            fastSpeculativeEnabled = prefs.getBoolean(
+                KEY_FAST_SPECULATIVE_ENABLED,
+                DEFAULT.fastSpeculativeEnabled,
+            ),
+            fastSpeculativeMinConfidence = prefs.getFloat(
+                KEY_FAST_SPECULATIVE_MIN_CONFIDENCE,
+                DEFAULT.fastSpeculativeMinConfidence,
+            ).coerceIn(0f, 1f),
+            fastSpeculativeMinPartialChars = prefs.getInt(
+                KEY_FAST_SPECULATIVE_MIN_PARTIAL_CHARS,
+                DEFAULT.fastSpeculativeMinPartialChars,
+            ).coerceIn(4, 200),
         )
     }
 }

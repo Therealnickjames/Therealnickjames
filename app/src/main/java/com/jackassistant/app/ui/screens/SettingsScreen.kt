@@ -218,6 +218,30 @@ fun SettingsScreen() {
             )
         )
     }
+    var fastSpeculativeEnabled by remember {
+        mutableStateOf(
+            userPrefs.getBoolean(
+                RoutingSettings.KEY_FAST_SPECULATIVE_ENABLED,
+                RoutingSettings.DEFAULT.fastSpeculativeEnabled,
+            )
+        )
+    }
+    var fastSpeculativeMinConfidence by remember {
+        mutableFloatStateOf(
+            userPrefs.getFloat(
+                RoutingSettings.KEY_FAST_SPECULATIVE_MIN_CONFIDENCE,
+                RoutingSettings.DEFAULT.fastSpeculativeMinConfidence,
+            )
+        )
+    }
+    var fastSpeculativeMinPartialChars by remember {
+        mutableLongStateOf(
+            userPrefs.getInt(
+                RoutingSettings.KEY_FAST_SPECULATIVE_MIN_PARTIAL_CHARS,
+                RoutingSettings.DEFAULT.fastSpeculativeMinPartialChars,
+            ).toLong()
+        )
+    }
 
     var anthropicLoadError by remember { mutableStateOf<String?>(null) }
     var openAiLoadError by remember { mutableStateOf<String?>(null) }
@@ -590,6 +614,45 @@ fun SettingsScreen() {
                     subtitle = "Dynamically shortens end-of-speech silence timeout for high-confidence requests.",
                 )
 
+                SettingSwitch(
+                    title = "FAST speculative pre-synthesis",
+                    checked = fastSpeculativeEnabled,
+                    onCheckedChange = {
+                        fastSpeculativeEnabled = it
+                        userPrefs.edit().putBoolean(RoutingSettings.KEY_FAST_SPECULATIVE_ENABLED, it).apply()
+                    },
+                    subtitle = "Pre-synthesizes likely FAST responses from partial transcript and reuses them on final match.",
+                )
+
+                LabeledFloatSlider(
+                    label = "Speculative FAST minimum confidence",
+                    helper = "Speculation only starts when partial routing confidence is at or above this value.",
+                    value = fastSpeculativeMinConfidence,
+                    valueRange = 0f..1f,
+                    onValueChange = { fastSpeculativeMinConfidence = it },
+                    onValueChangeFinished = {
+                        userPrefs.edit()
+                            .putFloat(RoutingSettings.KEY_FAST_SPECULATIVE_MIN_CONFIDENCE, fastSpeculativeMinConfidence)
+                            .apply()
+                    },
+                )
+
+                LabeledLongSlider(
+                    label = "Speculative minimum partial chars",
+                    helper = "Minimum partial transcript length before speculative FAST synthesis starts.",
+                    value = fastSpeculativeMinPartialChars,
+                    valueRange = 4L..80L,
+                    onValueChange = { fastSpeculativeMinPartialChars = it },
+                    onValueChangeFinished = {
+                        userPrefs.edit()
+                            .putInt(
+                                RoutingSettings.KEY_FAST_SPECULATIVE_MIN_PARTIAL_CHARS,
+                                fastSpeculativeMinPartialChars.toInt(),
+                            )
+                            .apply()
+                    },
+                )
+
                 LabeledFloatSlider(
                     label = "Endpointing high-confidence minimum",
                     helper = "When router confidence exceeds this, shorter endpointing can be used.",
@@ -670,6 +733,9 @@ fun SettingsScreen() {
                         endpointingFastSilenceMs = d.endpointingFastSilenceMs
                         endpointingHighConfidenceSilenceMs = d.endpointingHighConfidenceSilenceMs
                         endpointingDefaultSilenceMs = d.endpointingDefaultSilenceMs
+                        fastSpeculativeEnabled = d.fastSpeculativeEnabled
+                        fastSpeculativeMinConfidence = d.fastSpeculativeMinConfidence
+                        fastSpeculativeMinPartialChars = d.fastSpeculativeMinPartialChars.toLong()
 
                         userPrefs.edit()
                             .putFloat(RoutingSettings.KEY_FAST_PATH_MIN_CONFIDENCE, d.fastPathMinConfidence)
@@ -706,6 +772,15 @@ fun SettingsScreen() {
                                 d.endpointingHighConfidenceSilenceMs,
                             )
                             .putLong(RoutingSettings.KEY_ENDPOINTING_DEFAULT_SILENCE_MS, d.endpointingDefaultSilenceMs)
+                            .putBoolean(RoutingSettings.KEY_FAST_SPECULATIVE_ENABLED, d.fastSpeculativeEnabled)
+                            .putFloat(
+                                RoutingSettings.KEY_FAST_SPECULATIVE_MIN_CONFIDENCE,
+                                d.fastSpeculativeMinConfidence,
+                            )
+                            .putInt(
+                                RoutingSettings.KEY_FAST_SPECULATIVE_MIN_PARTIAL_CHARS,
+                                d.fastSpeculativeMinPartialChars,
+                            )
                             .apply()
                     },
                     modifier = Modifier
