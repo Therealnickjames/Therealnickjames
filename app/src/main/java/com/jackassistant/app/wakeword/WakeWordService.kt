@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.os.IBinder
@@ -25,6 +26,19 @@ import kotlinx.coroutines.*
  */
 class WakeWordService : Service() {
 
+    private enum class RouteType {
+        Bluetooth,
+        Wired,
+        Speaker,
+        Unknown,
+    }
+
+    private data class WakeRouteProfile(
+        val thresholdDelta: Float,
+        val consecutiveHotFrames: Int,
+        val refractoryMs: Long,
+    )
+
     companion object {
         private const val TAG = "WakeWordService"
         private const val NOTIFICATION_ID = 1001
@@ -40,7 +54,24 @@ class WakeWordService : Service() {
         private const val SMOOTHING_FRAMES = 8
         private const val REFRACTORY_PERIOD_MS = 1500L
         private const val WAKEWORD_PAUSE_AFTER_TRIGGER_MS = 62_000L
-        private const val MIN_CONSECUTIVE_HOT_FRAMES = 2
+
+        private val ROUTE_PROFILE_SPEAKER = WakeRouteProfile(
+            thresholdDelta = 0.08f,
+            consecutiveHotFrames = 3,
+            refractoryMs = REFRACTORY_PERIOD_MS + 800L,
+        )
+
+        private val ROUTE_PROFILE_HEADSET = WakeRouteProfile(
+            thresholdDelta = 0.0f,
+            consecutiveHotFrames = 2,
+            refractoryMs = REFRACTORY_PERIOD_MS,
+        )
+
+        private val ROUTE_PROFILE_UNKNOWN = WakeRouteProfile(
+            thresholdDelta = 0.04f,
+            consecutiveHotFrames = 2,
+            refractoryMs = REFRACTORY_PERIOD_MS + 300L,
+        )
 
         // Preferences
         private const val PREFS_NAME = "jack_user_settings"
@@ -71,6 +102,8 @@ class WakeWordService : Service() {
 
     private var detectionThreshold: Float = DEFAULT_WAKEWORD_THRESHOLD
     private var wakeWordEngine: OnnxWakeWordEngine? = null
+    private lateinit var audioManager: AudioManager
+    private var lastRouteType: RouteType = RouteType.Unknown
 
     override fun onCreate() {
         super.onCreate()
@@ -78,6 +111,7 @@ class WakeWordService : Service() {
 
         val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         detectionThreshold = prefs.getFloat(PREF_WAKEWORD_THRESHOLD, DEFAULT_WAKEWORD_THRESHOLD)
+        audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
 
         wakeWordEngine = OnnxWakeWordEngine.create(this)
         Log.d(TAG, "WakeWordService created (onnx enabled=${wakeWordEngine?.isEnabled == true}, threshold=$detectionThreshold)")
@@ -246,14 +280,25 @@ class WakeWordService : Service() {
                 while (probabilityBuffer.size > SMOOTHING_FRAMES) probabilityBuffer.removeFirst()
 
                 val smoothedProbability = probabilityBuffer.average().toFloat()
-                val adaptiveThreshold = (detectionThreshold + noisyEnvironmentThresholdPenalty(rmsDb)).coerceAtMost(0.95f)
+                val routeType = currentOutputRouteType()
+                if (routeType != lastRouteType) {
+                    lastRouteType = routeType
+                    Log.d(TAG, "wakeword_route type=$routeType")
+                }
+
+                val routeProfile = profileForRoute(routeType)
+                val adaptiveThreshold = (
+                    detectionThreshold +
+                        routeProfile.thresholdDelta +
+                        noisyEnvironmentThresholdPenalty(rmsDb)
+                    ).coerceAtMost(0.95f)
                 val now = System.currentTimeMillis()
 
                 val rawThreshold = (adaptiveThreshold * 0.85f).coerceIn(0f, 1f)
                 val isHotFrame = smoothedProbability >= adaptiveThreshold && probability >= rawThreshold
                 hotFrameStreak = if (isHotFrame) hotFrameStreak + 1 else 0
 
-                if (hotFrameStreak >= MIN_CONSECUTIVE_HOT_FRAMES && now - lastDetectionTime > REFRACTORY_PERIOD_MS) {
+                if (hotFrameStreak >= routeProfile.consecutiveHotFrames && now - lastDetectionTime > routeProfile.refractoryMs) {
                     lastDetectionTime = now
                     hotFrameStreak = 0
                     onWakeWordDetected(smoothedProbability)
@@ -313,6 +358,49 @@ class WakeWordService : Service() {
             rmsDb >= -36f -> 0.10f
             rmsDb >= -42f -> 0.06f
             else -> 0f
+        }
+    }
+
+    private fun profileForRoute(routeType: RouteType): WakeRouteProfile {
+        return when (routeType) {
+            RouteType.Bluetooth,
+            RouteType.Wired -> ROUTE_PROFILE_HEADSET
+
+            RouteType.Speaker -> ROUTE_PROFILE_SPEAKER
+            RouteType.Unknown -> ROUTE_PROFILE_UNKNOWN
+        }
+    }
+
+    private fun currentOutputRouteType(): RouteType {
+        return try {
+            val devices = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+
+            val hasBluetooth = devices.any {
+                when (it.type) {
+                    android.media.AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
+                    android.media.AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+                    android.media.AudioDeviceInfo.TYPE_BLE_HEADSET,
+                    android.media.AudioDeviceInfo.TYPE_BLE_SPEAKER -> true
+                    else -> false
+                }
+            }
+            if (hasBluetooth) return RouteType.Bluetooth
+
+            val hasWired = devices.any {
+                when (it.type) {
+                    android.media.AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+                    android.media.AudioDeviceInfo.TYPE_WIRED_HEADSET,
+                    android.media.AudioDeviceInfo.TYPE_USB_HEADSET,
+                    android.media.AudioDeviceInfo.TYPE_USB_DEVICE -> true
+                    else -> false
+                }
+            }
+            if (hasWired) return RouteType.Wired
+
+            RouteType.Speaker
+        } catch (t: Throwable) {
+            Log.w(TAG, "Failed to determine output route for wake profiles", t)
+            RouteType.Unknown
         }
     }
 

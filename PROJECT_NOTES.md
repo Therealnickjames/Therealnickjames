@@ -146,9 +146,11 @@ app/src/main/assets/models/
 	- `endpointing_mode mode=<default|high_confidence|fast>`
 
 ## Wake-Word Reliability Hardening (2026-02-15)
-- **Double-check trigger gate:** wake trigger now requires `MIN_CONSECUTIVE_HOT_FRAMES=2` consecutive hot frames instead of a single smoothed-threshold crossing.
+- **Double-check trigger gate:** wake trigger now requires consecutive hot frames (route-profile controlled) instead of a single smoothed-threshold crossing.
 - **Noisy-environment thresholding:** detection threshold is temporarily increased in louder conditions (based on per-chunk RMS dB) to reduce false accepts.
 - **Implementation:** `WakeWordService` now combines smoothed probability + minimum raw probability check before trigger.
+- **Route-aware profiles:** wake trigger logic now applies stricter profile on speaker route (higher threshold delta, more consecutive frames, longer refractory) and more permissive profile for Bluetooth/wired headsets.
+- **Debug marker:** `wakeword_route type=<Bluetooth|Wired|Speaker|Unknown>`
 	- `telemetry_reset all_metrics_cleared=true`
 
 ## Orchestration Status (2026-02-15)
