@@ -144,6 +144,11 @@ app/src/main/assets/models/
 - **Debug log marker:**
 	- `endpointing_update silenceMs=<ms>`
 	- `endpointing_mode mode=<default|high_confidence|fast>`
+
+## Wake-Word Reliability Hardening (2026-02-15)
+- **Double-check trigger gate:** wake trigger now requires `MIN_CONSECUTIVE_HOT_FRAMES=2` consecutive hot frames instead of a single smoothed-threshold crossing.
+- **Noisy-environment thresholding:** detection threshold is temporarily increased in louder conditions (based on per-chunk RMS dB) to reduce false accepts.
+- **Implementation:** `WakeWordService` now combines smoothed probability + minimum raw probability check before trigger.
 	- `telemetry_reset all_metrics_cleared=true`
 
 ## Orchestration Status (2026-02-15)

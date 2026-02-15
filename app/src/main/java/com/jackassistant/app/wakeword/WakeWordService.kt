@@ -40,6 +40,7 @@ class WakeWordService : Service() {
         private const val SMOOTHING_FRAMES = 8
         private const val REFRACTORY_PERIOD_MS = 1500L
         private const val WAKEWORD_PAUSE_AFTER_TRIGGER_MS = 62_000L
+        private const val MIN_CONSECUTIVE_HOT_FRAMES = 2
 
         // Preferences
         private const val PREFS_NAME = "jack_user_settings"
@@ -66,6 +67,7 @@ class WakeWordService : Service() {
     // Wake word detection state
     private val probabilityBuffer = ArrayDeque<Float>()
     private var lastDetectionTime = 0L
+    private var hotFrameStreak = 0
 
     private var detectionThreshold: Float = DEFAULT_WAKEWORD_THRESHOLD
     private var wakeWordEngine: OnnxWakeWordEngine? = null
@@ -244,12 +246,16 @@ class WakeWordService : Service() {
                 while (probabilityBuffer.size > SMOOTHING_FRAMES) probabilityBuffer.removeFirst()
 
                 val smoothedProbability = probabilityBuffer.average().toFloat()
+                val adaptiveThreshold = (detectionThreshold + noisyEnvironmentThresholdPenalty(rmsDb)).coerceAtMost(0.95f)
                 val now = System.currentTimeMillis()
 
-                if (smoothedProbability >= detectionThreshold &&
-                    now - lastDetectionTime > REFRACTORY_PERIOD_MS
-                ) {
+                val rawThreshold = (adaptiveThreshold * 0.85f).coerceIn(0f, 1f)
+                val isHotFrame = smoothedProbability >= adaptiveThreshold && probability >= rawThreshold
+                hotFrameStreak = if (isHotFrame) hotFrameStreak + 1 else 0
+
+                if (hotFrameStreak >= MIN_CONSECUTIVE_HOT_FRAMES && now - lastDetectionTime > REFRACTORY_PERIOD_MS) {
                     lastDetectionTime = now
+                    hotFrameStreak = 0
                     onWakeWordDetected(smoothedProbability)
                 }
             } catch (ce: CancellationException) {
@@ -278,8 +284,8 @@ class WakeWordService : Service() {
         Log.i(TAG, "Wake word detected (p=$probability)")
 
         // Spotify-style: keep interaction in foreground service notifications; do not pop UI.
-            val detectedAtNanos = SystemClock.elapsedRealtimeNanos()
-            JackStreamingService.onWakeWordTriggered(this, probability, detectedAtNanos)
+        val detectedAtNanos = SystemClock.elapsedRealtimeNanos()
+        JackStreamingService.onWakeWordTriggered(this, probability, detectedAtNanos)
         updateNotification("Wake word detected • Jack listening")
 
         // Pause wake-word mic capture while a hands-free voice session runs in JackStreamingService.
@@ -298,6 +304,15 @@ class WakeWordService : Service() {
                 startWakeWordDetection()
             }
             updateNotification("Listening for wake word...")
+        }
+    }
+
+    private fun noisyEnvironmentThresholdPenalty(rmsDb: Float): Float {
+        return when {
+            rmsDb >= -30f -> 0.15f
+            rmsDb >= -36f -> 0.10f
+            rmsDb >= -42f -> 0.06f
+            else -> 0f
         }
     }
 
