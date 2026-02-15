@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="purple_200">#FFBB86FC</color>
+    <color name="purple_500">#7B2FBE</color>
+    <color name="purple_700">#5A2189</color>
+    <color name="teal_200">#FF03DAC5</color>
+    <color name="teal_700">#FF018786</color>
+    <color name="black">#FF000000</color>
+    <color name="white">#FFFFFFFF</color>
+    <color name="grey_900">#FF212121</color>
+    <color name="red_400">#FFCF6679</color>
+    
+    <!-- Jack App specific colors -->
+    <color name="dark_background">#0D0B1A</color>
+    <color name="dark_surface">#1A1625</color>
+    <color name="purple_accent">#7B2FBE</color>
+    <color name="text_primary">#FFFFFF</color>
+    <color name="text_secondary">#B3FFFFFF</color>
+</resources>

@@ -1,0 +1,309 @@
+package com.jackassistant.app.wakeword
+
+import android.app.*
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.MediaRecorder
+import android.os.IBinder
+import android.os.SystemClock
+import android.util.Log
+import androidx.core.app.NotificationCompat
+import com.jackassistant.app.MainActivity
+import com.jackassistant.app.R
+import com.jackassistant.app.service.JackStreamingService
+import kotlinx.coroutines.*
+
+/**
+ * Foreground service for wake word detection using openWakeWord ONNX models.
+ *
+ * Audio: 16kHz mono PCM16
+ * Chunking: 80ms (1280 samples)
+ * Pipeline: PCM -> melspectrogram.onnx -> embedding_model.onnx -> wake word model -> probability
+ */
+class WakeWordService : Service() {
+
+    companion object {
+        private const val TAG = "WakeWordService"
+        private const val NOTIFICATION_ID = 1001
+        private const val CHANNEL_ID = "wake_word_channel"
+
+        // Audio configuration
+        private const val SAMPLE_RATE = 16000
+        private const val CHANNELS = AudioFormat.CHANNEL_IN_MONO
+        private const val ENCODING = AudioFormat.ENCODING_PCM_16BIT
+        private const val CHUNK_SAMPLES = 1280 // 80ms at 16kHz
+
+        // Trigger logic
+        private const val SMOOTHING_FRAMES = 8
+        private const val REFRACTORY_PERIOD_MS = 1500L
+        private const val WAKEWORD_PAUSE_AFTER_TRIGGER_MS = 62_000L
+
+        // Preferences
+        private const val PREFS_NAME = "jack_user_settings"
+        private const val PREF_WAKEWORD_THRESHOLD = "wake_word_detection_threshold"
+        private const val DEFAULT_WAKEWORD_THRESHOLD = 0.5f
+
+        fun startService(context: Context) {
+            val intent = Intent(context, WakeWordService::class.java)
+            context.startForegroundService(intent)
+        }
+
+        fun stopService(context: Context) {
+            val intent = Intent(context, WakeWordService::class.java)
+            context.stopService(intent)
+        }
+    }
+
+    private var audioRecord: AudioRecord? = null
+    private var isRunning = false
+    private var detectionJob: Job? = null
+
+    private val serviceScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+
+    // Wake word detection state
+    private val probabilityBuffer = ArrayDeque<Float>()
+    private var lastDetectionTime = 0L
+
+    private var detectionThreshold: Float = DEFAULT_WAKEWORD_THRESHOLD
+    private var wakeWordEngine: OnnxWakeWordEngine? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        createNotificationChannel()
+
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        detectionThreshold = prefs.getFloat(PREF_WAKEWORD_THRESHOLD, DEFAULT_WAKEWORD_THRESHOLD)
+
+        wakeWordEngine = OnnxWakeWordEngine.create(this)
+        Log.d(TAG, "WakeWordService created (onnx enabled=${wakeWordEngine?.isEnabled == true}, threshold=$detectionThreshold)")
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        Log.d(TAG, "WakeWordService starting")
+
+        val notification = createNotification(text = "Listening for wake word...")
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            startForeground(
+                NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            )
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+
+        startWakeWordDetection()
+
+        return START_STICKY
+    }
+
+    override fun onDestroy() {
+        Log.d(TAG, "WakeWordService stopping")
+        stopWakeWordDetection()
+
+        try {
+            wakeWordEngine?.close()
+        } catch (_: Throwable) {
+        }
+        wakeWordEngine = null
+
+        serviceScope.cancel()
+        super.onDestroy()
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        Log.d(TAG, "Task removed; stopping wake word service")
+        stopSelf()
+        super.onTaskRemoved(rootIntent)
+    }
+
+    private fun createNotificationChannel() {
+        val channel = NotificationChannel(
+            CHANNEL_ID,
+            "Wake Word Detection",
+            NotificationManager.IMPORTANCE_LOW
+        ).apply {
+            description = "Listening for wake word"
+            setSound(null, null)
+        }
+
+        val notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        notificationManager.createNotificationChannel(channel)
+    }
+
+    private fun createNotification(text: String): Notification {
+        val intent = Intent(this, MainActivity::class.java)
+        val pendingIntent = PendingIntent.getActivity(
+            this,
+            0,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle("Jack Assistant")
+            .setContentText(text)
+            .setSmallIcon(R.drawable.ic_mic)
+            .setContentIntent(pendingIntent)
+            .setOngoing(true)
+            .setSilent(true)
+            .build()
+    }
+
+    private fun startWakeWordDetection() {
+        if (isRunning) return
+
+        if (wakeWordEngine?.isEnabled != true) {
+            Log.w(TAG, "Wake word engine is disabled (missing models or init failure). Service will stay alive but not detect.")
+            updateNotification("Wake word disabled (missing models)")
+        } else {
+            Log.i(TAG, "Starting ONNX wake word detection")
+        }
+
+        val bufferSize = AudioRecord.getMinBufferSize(SAMPLE_RATE, CHANNELS, ENCODING)
+        val adjustedBufferSize = maxOf(bufferSize, SAMPLE_RATE / 2)
+
+        try {
+            audioRecord = AudioRecord.Builder()
+                .setAudioSource(MediaRecorder.AudioSource.VOICE_RECOGNITION)
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setSampleRate(SAMPLE_RATE)
+                        .setChannelMask(CHANNELS)
+                        .setEncoding(ENCODING)
+                        .build()
+                )
+                .setBufferSizeInBytes(adjustedBufferSize)
+                .build()
+
+            if (audioRecord?.state != AudioRecord.STATE_INITIALIZED) {
+                Log.e(TAG, "AudioRecord failed to initialize")
+                return
+            }
+
+            isRunning = true
+            audioRecord?.startRecording()
+
+            detectionJob = serviceScope.launch {
+                processAudio()
+            }
+
+            Log.d(TAG, "Wake word detection started")
+        } catch (e: SecurityException) {
+            Log.e(TAG, "Missing microphone permission", e)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to start audio recording", e)
+        }
+    }
+
+    private fun stopWakeWordDetection() {
+        isRunning = false
+        detectionJob?.cancel()
+
+        audioRecord?.apply {
+            if (recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                stop()
+            }
+            release()
+        }
+        audioRecord = null
+
+        Log.d(TAG, "Wake word detection stopped")
+    }
+
+    private suspend fun processAudio() = withContext(Dispatchers.Default) {
+        val audioBuffer = ShortArray(CHUNK_SAMPLES)
+
+        while (isRunning && audioRecord != null) {
+            try {
+                val samplesRead = audioRecord?.read(audioBuffer, 0, CHUNK_SAMPLES, AudioRecord.READ_BLOCKING) ?: 0
+                if (samplesRead <= 0) {
+                    delay(10)
+                    continue
+                }
+
+                // Optional cheap gating: skip extremely silent frames.
+                val rmsDb = calculateRMSdB(audioBuffer, samplesRead)
+                if (rmsDb < -60f) {
+                    continue
+                }
+
+                val engine = wakeWordEngine
+                val probability = if (engine?.isEnabled == true) {
+                    engine.predict(audioBuffer, samplesRead)
+                } else {
+                    0f
+                }
+
+                probabilityBuffer.addLast(probability)
+                while (probabilityBuffer.size > SMOOTHING_FRAMES) probabilityBuffer.removeFirst()
+
+                val smoothedProbability = probabilityBuffer.average().toFloat()
+                val now = System.currentTimeMillis()
+
+                if (smoothedProbability >= detectionThreshold &&
+                    now - lastDetectionTime > REFRACTORY_PERIOD_MS
+                ) {
+                    lastDetectionTime = now
+                    onWakeWordDetected(smoothedProbability)
+                }
+            } catch (ce: CancellationException) {
+                // Service stopping.
+                return@withContext
+            } catch (t: Throwable) {
+                Log.e(TAG, "Error processing audio", t)
+                delay(100)
+            }
+        }
+    }
+
+    private fun calculateRMSdB(frame: ShortArray, n: Int): Float {
+        var sumSquares = 0.0
+        val count = n.coerceAtMost(frame.size).coerceAtLeast(1)
+        for (i in 0 until count) {
+            val s = frame[i].toDouble()
+            sumSquares += s * s
+        }
+        val meanSquares = sumSquares / count
+        val rms = kotlin.math.sqrt(meanSquares)
+        return if (rms > 0) 20 * kotlin.math.log10(rms / 32767.0).toFloat() else -80.0f
+    }
+
+    private fun onWakeWordDetected(probability: Float) {
+        Log.i(TAG, "Wake word detected (p=$probability)")
+
+        // Spotify-style: keep interaction in foreground service notifications; do not pop UI.
+            val detectedAtNanos = SystemClock.elapsedRealtimeNanos()
+            JackStreamingService.onWakeWordTriggered(this, probability, detectedAtNanos)
+        updateNotification("Wake word detected • Jack listening")
+
+        // Pause wake-word mic capture while a hands-free voice session runs in JackStreamingService.
+        stopWakeWordDetection()
+
+        // Also send a local broadcast for in-app listeners
+        val broadcastIntent = Intent("com.jackassistant.WAKE_WORD_DETECTED").apply {
+            putExtra("wake_word_probability", probability)
+            setPackage(packageName)
+        }
+        sendBroadcast(broadcastIntent)
+
+        serviceScope.launch {
+            delay(WAKEWORD_PAUSE_AFTER_TRIGGER_MS)
+            if (!isRunning) {
+                startWakeWordDetection()
+            }
+            updateNotification("Listening for wake word...")
+        }
+    }
+
+    private fun updateNotification(text: String) {
+        val notification = createNotification(text)
+        val notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        notificationManager.notify(NOTIFICATION_ID, notification)
+    }
+}

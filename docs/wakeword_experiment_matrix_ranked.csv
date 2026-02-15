@@ -1,0 +1,16 @@
+run_id,phase,model_version,threshold,smoothing_frames,refractory_ms,route,learning_rate,epochs,aug_noise,aug_reverb,aug_codec_bt,hard_negative_weight,train_hours,val_hours,test_hours,false_accepts,total_bg_hours,far_per_hour,misses,total_positive,frr_percent,avg_wake_latency_ms,p95_wake_latency_ms,cpu_avg_percent,battery_drain_percent_per_hour,pass_far,pass_frr,pass_latency,pass_power,overall_pass,notes,rank_far_first
+R1,A-calibration,current,0.50,8,1500,global,,,,,,,,,, , ,, , ,, , , , ,,,, ,,,1
+R2,A-calibration,current,0.55,8,1500,global,,,,,,,,,, , ,, , ,, , , , ,,,, ,,,8
+R3,A-calibration,current,0.60,8,1500,global,,,,,,,,,, , ,, , ,, , , , ,,,, ,,,9
+R4,A-calibration,current,0.55,10,1800,global,,,,,,,,,, , ,, , ,, , , , ,,,, ,,,10
+R5,A-calibration,current,0.60,10,1800,global,,,,,,,,,, , ,, , ,, , , , ,,,, ,,,11
+R6,A-calibration,current,0.65,10,2000,global,,,,,,,,,, , ,, , ,, , , , ,,,, ,,,12
+R7,B-route-calibration,current,best+0.03,best+2,best+300,bluetooth,,,,,,,,,, , ,, , ,, , , , ,,,, ,,,13
+R8,B-route-calibration,current,best+0.05,best+2,best+500,bluetooth,,,,,,,,,, , ,, , ,, , , , ,,,, ,,,14
+R9,B-route-calibration,current,best,best,best,speaker,,,,,,,,,, , ,, , ,, , , , ,,,, ,,,15
+R10,B-route-calibration,current,best+0.02,best+1,best+200,speaker,,,,,,,,,, , ,, , ,, , , , ,,,, ,,,2
+R11,C-finetune,ft_light_aug,,,,global,0.001,8,Y,Y,N,1.0,,,, , ,, , ,, , , , ,,,, ,,,3
+R12,C-finetune,ft_hardneg,,,,global,0.001,8,Y,Y,N,1.5,,,, , ,, , ,, , , , ,,,, ,,,4
+R13,C-finetune,ft_codec_aug,,,,global,0.001,8,Y,Y,Y,1.0,,,, , ,, , ,, , , , ,,,, ,,,5
+R14,C-finetune,ft_hardneg_low_lr,,,,global,0.0005,10,Y,Y,Y,1.5,,,, , ,, , ,, , , , ,,,, ,,,6
+R15,C-final,best_finetune+recalibrated,,,,route_specific,,,,,,,,, , , ,, , ,, , , , ,,,,Final ship candidate,,,7
