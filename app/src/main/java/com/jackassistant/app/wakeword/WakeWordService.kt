@@ -36,7 +36,7 @@ class WakeWordService : Service() {
     private data class WakeRouteProfile(
         val thresholdDelta: Float,
         val consecutiveHotFrames: Int,
-        val refractoryMs: Long,
+        val refractoryOffsetMs: Long,
     )
 
     companion object {
@@ -51,32 +51,25 @@ class WakeWordService : Service() {
         private const val CHUNK_SAMPLES = 1280 // 80ms at 16kHz
 
         // Trigger logic
-        private const val SMOOTHING_FRAMES = 8
-        private const val REFRACTORY_PERIOD_MS = 1500L
         private const val WAKEWORD_PAUSE_AFTER_TRIGGER_MS = 62_000L
 
         private val ROUTE_PROFILE_SPEAKER = WakeRouteProfile(
             thresholdDelta = 0.08f,
             consecutiveHotFrames = 3,
-            refractoryMs = REFRACTORY_PERIOD_MS + 800L,
+            refractoryOffsetMs = 800L,
         )
 
         private val ROUTE_PROFILE_HEADSET = WakeRouteProfile(
             thresholdDelta = 0.0f,
             consecutiveHotFrames = 2,
-            refractoryMs = REFRACTORY_PERIOD_MS,
+            refractoryOffsetMs = 0L,
         )
 
         private val ROUTE_PROFILE_UNKNOWN = WakeRouteProfile(
             thresholdDelta = 0.04f,
             consecutiveHotFrames = 2,
-            refractoryMs = REFRACTORY_PERIOD_MS + 300L,
+            refractoryOffsetMs = 300L,
         )
-
-        // Preferences
-        private const val PREFS_NAME = "jack_user_settings"
-        private const val PREF_WAKEWORD_THRESHOLD = "wake_word_detection_threshold"
-        private const val DEFAULT_WAKEWORD_THRESHOLD = 0.5f
 
         fun startService(context: Context) {
             val intent = Intent(context, WakeWordService::class.java)
@@ -100,7 +93,9 @@ class WakeWordService : Service() {
     private var lastDetectionTime = 0L
     private var hotFrameStreak = 0
 
-    private var detectionThreshold: Float = DEFAULT_WAKEWORD_THRESHOLD
+    private var detectionThreshold: Float = WakeWordCalibration.DEFAULT.threshold
+    private var smoothingFrames: Int = WakeWordCalibration.DEFAULT.smoothingFrames
+    private var refractoryBaseMs: Long = WakeWordCalibration.DEFAULT.refractoryMs
     private var wakeWordEngine: OnnxWakeWordEngine? = null
     private lateinit var audioManager: AudioManager
     private var lastRouteType: RouteType = RouteType.Unknown
@@ -109,15 +104,18 @@ class WakeWordService : Service() {
         super.onCreate()
         createNotificationChannel()
 
-        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        detectionThreshold = prefs.getFloat(PREF_WAKEWORD_THRESHOLD, DEFAULT_WAKEWORD_THRESHOLD)
         audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        reloadCalibrationConfig()
 
         wakeWordEngine = OnnxWakeWordEngine.create(this)
-        Log.d(TAG, "WakeWordService created (onnx enabled=${wakeWordEngine?.isEnabled == true}, threshold=$detectionThreshold)")
+        Log.d(
+            TAG,
+            "WakeWordService created (onnx enabled=${wakeWordEngine?.isEnabled == true}, threshold=$detectionThreshold, smoothing=$smoothingFrames, refractoryMs=$refractoryBaseMs)",
+        )
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        reloadCalibrationConfig()
         Log.d(TAG, "WakeWordService starting")
 
         val notification = createNotification(text = "Listening for wake word...")
@@ -277,7 +275,7 @@ class WakeWordService : Service() {
                 }
 
                 probabilityBuffer.addLast(probability)
-                while (probabilityBuffer.size > SMOOTHING_FRAMES) probabilityBuffer.removeFirst()
+                while (probabilityBuffer.size > smoothingFrames) probabilityBuffer.removeFirst()
 
                 val smoothedProbability = probabilityBuffer.average().toFloat()
                 val routeType = currentOutputRouteType()
@@ -298,7 +296,8 @@ class WakeWordService : Service() {
                 val isHotFrame = smoothedProbability >= adaptiveThreshold && probability >= rawThreshold
                 hotFrameStreak = if (isHotFrame) hotFrameStreak + 1 else 0
 
-                if (hotFrameStreak >= routeProfile.consecutiveHotFrames && now - lastDetectionTime > routeProfile.refractoryMs) {
+                val routeRefractoryMs = refractoryBaseMs + routeProfile.refractoryOffsetMs
+                if (hotFrameStreak >= routeProfile.consecutiveHotFrames && now - lastDetectionTime > routeRefractoryMs) {
                     lastDetectionTime = now
                     hotFrameStreak = 0
                     onWakeWordDetected(smoothedProbability)
@@ -402,6 +401,23 @@ class WakeWordService : Service() {
             Log.w(TAG, "Failed to determine output route for wake profiles", t)
             RouteType.Unknown
         }
+    }
+
+    private fun reloadCalibrationConfig() {
+        val prefs = WakeWordCalibration.prefs(this)
+        val config = WakeWordCalibration.load(prefs)
+
+        detectionThreshold = config.threshold
+        smoothingFrames = config.smoothingFrames
+        refractoryBaseMs = config.refractoryMs
+
+        probabilityBuffer.clear()
+        hotFrameStreak = 0
+
+        Log.d(
+            TAG,
+            "wakeword_calibration profile=${config.profile} threshold=$detectionThreshold smoothing=$smoothingFrames refractoryMs=$refractoryBaseMs",
+        )
     }
 
     private fun updateNotification(text: String) {

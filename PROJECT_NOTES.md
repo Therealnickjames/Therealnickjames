@@ -167,6 +167,16 @@ app/src/main/assets/models/
 - **Debug marker:** `wakeword_route type=<Bluetooth|Wired|Speaker|Unknown>`
 	- `telemetry_reset all_metrics_cleared=true`
 
+## Wake Calibration Presets (2026-02-15)
+- **Module:** `app/src/main/java/com/jackassistant/app/wakeword/WakeWordCalibration.kt`
+- **Profiles:** `R1`, `R2`, `R3`, and `CUSTOM` persisted in SharedPreferences.
+- **Runtime wiring:** `WakeWordService` now reloads calibration on start and applies:
+	- wake threshold (`wake_word_detection_threshold`)
+	- smoothing frames (`wake_word_smoothing_frames`)
+	- base refractory ms (`wake_word_refractory_ms`)
+- **Settings UI:** Voice settings now expose one-tap preset apply + manual sliders for smoothing and refractory (manual edits switch profile to `CUSTOM`).
+- **Debug marker:** `wakeword_calibration profile=<...> threshold=<...> smoothing=<...> refractoryMs=<...>`
+
 ## Orchestration Status (2026-02-15)
 - **Wake word handoff:** Home now auto-starts voice loop from both launch intent extras (`speech_detected` / `wake_word_detected`) and runtime `com.jackassistant.WAKE_WORD_DETECTED` broadcast.
 - **Partial-time intent routing:** `RuleBasedIntentRouter` runs during streaming partial transcripts; can request prewarm and decide FAST vs FULL before final transcript.

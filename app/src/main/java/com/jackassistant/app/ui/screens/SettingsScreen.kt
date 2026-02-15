@@ -33,6 +33,7 @@ import com.jackassistant.app.security.getOpenAiApiKey
 import com.jackassistant.app.security.saveAnthropicApiKey
 import com.jackassistant.app.security.saveOpenAiApiKey
 import com.jackassistant.app.voice.LatencyTelemetry
+import com.jackassistant.app.wakeword.WakeWordCalibration
 import kotlinx.coroutines.launch
 import androidx.compose.runtime.rememberCoroutineScope
 import kotlinx.coroutines.delay
@@ -48,6 +49,7 @@ fun SettingsScreen() {
     val userPrefs = remember {
         context.getSharedPreferences("jack_user_settings", Context.MODE_PRIVATE)
     }
+    val wakeCalibrationDefaults = remember { WakeWordCalibration.load(userPrefs) }
     // V0: biometric disabled — not properly implemented (CryptoObject binding missing)
     val requireBiometricForKeys = false
 
@@ -57,7 +59,16 @@ fun SettingsScreen() {
     var openAiKeyVisible by remember { mutableStateOf(false) }
 
     var wakeWordSensitivity by remember {
-        mutableFloatStateOf(userPrefs.getFloat("wake_word_detection_threshold", 0.5f))
+        mutableFloatStateOf(wakeCalibrationDefaults.threshold)
+    }
+    var wakeWordSmoothingFrames by remember {
+        mutableLongStateOf(wakeCalibrationDefaults.smoothingFrames.toLong())
+    }
+    var wakeWordRefractoryMs by remember {
+        mutableLongStateOf(wakeCalibrationDefaults.refractoryMs)
+    }
+    var wakeWordCalibrationProfile by remember {
+        mutableStateOf(wakeCalibrationDefaults.profile)
     }
     var silenceThresholdDbfs by remember {
         mutableFloatStateOf(userPrefs.getFloat("silence_threshold_dbfs", AudioConstants.DEFAULT_SILENCE_THRESHOLD_DBFS))
@@ -335,6 +346,63 @@ fun SettingsScreen() {
                 // Wake word detection threshold
                 Column {
                     Text(
+                        text = "Wake calibration preset",
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Text(
+                        text = "Apply R1/R2/R3 quickly. Manual slider changes switch to CUSTOM.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        listOf(
+                            WakeWordCalibration.ProfileId.R1,
+                            WakeWordCalibration.ProfileId.R2,
+                            WakeWordCalibration.ProfileId.R3,
+                        ).forEach { profile ->
+                            val selected = wakeWordCalibrationProfile == profile
+                            OutlinedButton(
+                                onClick = {
+                                    val p = WakeWordCalibration.preset(profile)
+                                    wakeWordCalibrationProfile = profile
+                                    wakeWordSensitivity = p.threshold
+                                    wakeWordSmoothingFrames = p.smoothingFrames.toLong()
+                                    wakeWordRefractoryMs = p.refractoryMs
+                                    WakeWordCalibration.savePreset(userPrefs, profile)
+                                },
+                                modifier = Modifier.weight(1f),
+                                shape = MaterialTheme.shapes.large,
+                                colors = ButtonDefaults.outlinedButtonColors(
+                                    containerColor = if (selected) {
+                                        MaterialTheme.colorScheme.primaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.surface
+                                    }
+                                ),
+                            ) {
+                                Text(text = profile.name)
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    Text(
+                        text = "Active profile: ${wakeWordCalibrationProfile.name}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    Text(
                         text = stringResource(R.string.wake_word_sensitivity),
                         style = MaterialTheme.typography.bodyLarge,
                         color = MaterialTheme.colorScheme.onSurface
@@ -346,9 +414,13 @@ fun SettingsScreen() {
                         value = wakeWordSensitivity,
                         onValueChange = { wakeWordSensitivity = it },
                         onValueChangeFinished = {
-                            userPrefs.edit()
-                                .putFloat("wake_word_detection_threshold", wakeWordSensitivity)
-                                .apply()
+                            wakeWordCalibrationProfile = WakeWordCalibration.ProfileId.CUSTOM
+                            WakeWordCalibration.saveCustom(
+                                prefs = userPrefs,
+                                threshold = wakeWordSensitivity,
+                                smoothingFrames = wakeWordSmoothingFrames.toInt(),
+                                refractoryMs = wakeWordRefractoryMs,
+                            )
                         },
                         valueRange = 0.1f..1.0f,
                         steps = 8
@@ -374,6 +446,50 @@ fun SettingsScreen() {
                             color = MaterialTheme.colorScheme.outline
                         )
                     }
+
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    LabeledLongSlider(
+                        label = "Wake smoothing frames",
+                        helper = "Higher values reduce false triggers but can slightly increase trigger delay.",
+                        value = wakeWordSmoothingFrames,
+                        valueRange = 1L..16L,
+                        onValueChange = { wakeWordSmoothingFrames = it },
+                        onValueChangeFinished = {
+                            wakeWordCalibrationProfile = WakeWordCalibration.ProfileId.CUSTOM
+                            WakeWordCalibration.saveCustom(
+                                prefs = userPrefs,
+                                threshold = wakeWordSensitivity,
+                                smoothingFrames = wakeWordSmoothingFrames.toInt(),
+                                refractoryMs = wakeWordRefractoryMs,
+                            )
+                        },
+                    )
+
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    LabeledLongSlider(
+                        label = "Wake refractory (ms)",
+                        helper = "Minimum cooldown between wake triggers.",
+                        value = wakeWordRefractoryMs,
+                        valueRange = 400L..4000L,
+                        onValueChange = { wakeWordRefractoryMs = it },
+                        onValueChangeFinished = {
+                            wakeWordCalibrationProfile = WakeWordCalibration.ProfileId.CUSTOM
+                            WakeWordCalibration.saveCustom(
+                                prefs = userPrefs,
+                                threshold = wakeWordSensitivity,
+                                smoothingFrames = wakeWordSmoothingFrames.toInt(),
+                                refractoryMs = wakeWordRefractoryMs,
+                            )
+                        },
+                    )
+
+                    Text(
+                        text = "Wake calibration changes apply when WakeWordService restarts.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
 
                 // Silence threshold (Energy VAD)
