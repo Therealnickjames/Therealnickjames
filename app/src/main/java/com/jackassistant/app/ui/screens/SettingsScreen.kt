@@ -34,6 +34,7 @@ import com.jackassistant.app.security.saveAnthropicApiKey
 import com.jackassistant.app.security.saveOpenAiApiKey
 import com.jackassistant.app.voice.LatencyTelemetry
 import com.jackassistant.app.wakeword.WakeWordCalibration
+import com.jackassistant.app.wakeword.WakeWordService
 import kotlinx.coroutines.launch
 import androidx.compose.runtime.rememberCoroutineScope
 import kotlinx.coroutines.delay
@@ -490,6 +491,22 @@ fun SettingsScreen() {
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+
+                    OutlinedButton(
+                        onClick = {
+                            coroutineScope.launch {
+                                WakeWordService.stopService(context)
+                                delay(300)
+                                WakeWordService.startService(context)
+                            }
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(46.dp),
+                        shape = MaterialTheme.shapes.large,
+                    ) {
+                        Text(text = "Restart wake service now")
+                    }
                 }
 
                 // Silence threshold (Energy VAD)
