@@ -31,6 +31,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.joinAll
@@ -496,6 +497,8 @@ class VoiceLoopOrchestrator(
 
         _state.value = State.Thinking(finalTranscript = transcript)
 
+        refreshCachedApiKeysIfPossible()
+
         val fastPathMinConfidence = RoutingSettings.load(routingPrefs).fastPathMinConfidence
 
         if (routingDecision.path == RoutingPath.FAST && routingDecision.confidence >= fastPathMinConfidence) {
@@ -556,6 +559,8 @@ class VoiceLoopOrchestrator(
 
             val writerJobs = ArrayList<Job>(16)
             val firstQueued = CompletableDeferred<Unit>()
+            var ttsFailureCount = 0
+            val ttsScope = CoroutineScope(this.coroutineContext + SupervisorJob(this.coroutineContext[Job]))
 
             val enqueueJob = launch {
                 var enqueued = 0
@@ -567,12 +572,18 @@ class VoiceLoopOrchestrator(
                     val stream = ttsClient.startSynthesizeOpusStream(
                         text = clean,
                         openAiApiKey = openAiKey,
-                        scope = this,
+                        scope = ttsScope,
                         onFirstAudioByte = {
                             firstTtsByteNanos.compareAndSet(0L, SystemClock.elapsedRealtimeNanos())
                         },
                     )
                     writerJobs.add(stream.job)
+                    stream.job.invokeOnCompletion { t ->
+                        if (t != null && t !is CancellationException) {
+                            ttsFailureCount++
+                            Log.w(tag, "TTS stream failed for chunk; continuing turn", t)
+                        }
+                    }
 
                     val item = androidx.media3.common.MediaItem.Builder()
                         .setUri(stream.mediaItemUri)
@@ -640,12 +651,15 @@ class VoiceLoopOrchestrator(
 
                 enqueueJob.join()
 
-                // Propagate any TTS writer failures (including mid-stream failures).
-                writerJobs.joinAll()
+                writerJobs.forEach { it.join() }
 
                 // If we never enqueued any audio, don't wait for playback.
                 if (firstQueued.isCompleted) {
                     playbackManager.awaitPlaylistEnded()
+                }
+
+                if (!firstQueued.isCompleted && ttsFailureCount > 0) {
+                    throw IllegalStateException("TTS unavailable for this response")
                 }
 
                 if (!firstQueued.isCompleted) {
@@ -653,9 +667,18 @@ class VoiceLoopOrchestrator(
                 } else {
                     speakingJob.join()
                 }
+
+                if (ttsFailureCount > 0) {
+                    Log.w(tag, "Turn completed with $ttsFailureCount missing TTS chunk(s)")
+                }
             } finally {
                 try {
                     sentences.close()
+                } catch (_: Throwable) {
+                }
+
+                try {
+                    ttsScope.cancel()
                 } catch (_: Throwable) {
                 }
 
@@ -723,14 +746,22 @@ class VoiceLoopOrchestrator(
         coroutineScope {
             val writerJobs = ArrayList<Job>(chunks.size)
             val firstQueued = CompletableDeferred<Unit>()
+            var ttsFailureCount = 0
+            val ttsScope = CoroutineScope(this.coroutineContext + SupervisorJob(this.coroutineContext[Job]))
 
             chunks.forEachIndexed { index, chunk ->
                 val stream = ttsClient.startSynthesizeOpusStream(
                     text = chunk,
                     openAiApiKey = openAiKey,
-                    scope = this,
+                    scope = ttsScope,
                 )
                 writerJobs.add(stream.job)
+                stream.job.invokeOnCompletion { t ->
+                    if (t != null && t !is CancellationException) {
+                        ttsFailureCount++
+                        Log.w(tag, "FAST TTS stream failed for chunk; continuing", t)
+                    }
+                }
 
                 val item = androidx.media3.common.MediaItem.Builder()
                     .setUri(stream.mediaItemUri)
@@ -751,8 +782,14 @@ class VoiceLoopOrchestrator(
             playbackManager.awaitFirstPlaying()
             _state.value = State.Speaking(finalTranscript = transcript)
 
-            writerJobs.joinAll()
+            writerJobs.forEach { it.join() }
             playbackManager.awaitPlaylistEnded()
+
+            if (ttsFailureCount > 0) {
+                Log.w(tag, "FAST response completed with $ttsFailureCount missing TTS chunk(s)")
+            }
+
+            ttsScope.cancel()
         }
 
         conversationTurns.addLast(ConversationTurn(role = "user", content = transcript))
@@ -811,6 +848,35 @@ class VoiceLoopOrchestrator(
         }
 
         Log.d(tag, "fast_speculation_clear reason=$reason")
+    }
+
+    private suspend fun refreshCachedApiKeysIfPossible() {
+        when (val openAiResult = keystoreManager.getOpenAiApiKey(activity = null)) {
+            is KeystoreResult.Success -> {
+                if (cachedOpenAiApiKey != openAiResult.data) {
+                    cachedOpenAiApiKey = openAiResult.data
+                    clearFastSpeculation(reason = "openai-key-rotated")
+                    Log.d(tag, "Detected OpenAI key rotation; refreshed cached key")
+                }
+            }
+
+            is KeystoreResult.Error -> {
+                Log.w(tag, "OpenAI key refresh failed; continuing with cached key: ${openAiResult.message}")
+            }
+        }
+
+        when (val anthropicResult = keystoreManager.getAnthropicApiKey(activity = null)) {
+            is KeystoreResult.Success -> {
+                if (cachedAnthropicApiKey != anthropicResult.data) {
+                    cachedAnthropicApiKey = anthropicResult.data
+                    Log.d(tag, "Detected Anthropic key rotation; refreshed cached key")
+                }
+            }
+
+            is KeystoreResult.Error -> {
+                Log.w(tag, "Anthropic key refresh failed; continuing with cached key: ${anthropicResult.message}")
+            }
+        }
     }
 
     /**

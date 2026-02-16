@@ -35,6 +35,11 @@ class AudioPlaybackManager(
     private val tag: String = "AudioPlaybackManager",
 ) : Closeable {
 
+    companion object {
+        private const val TTS_CACHE_MAX_FILES = 80
+        private const val TTS_CACHE_MAX_AGE_MS = 24L * 60L * 60L * 1000L
+    }
+
     sealed class State {
         data object Idle : State()
         data object Buffering : State()
@@ -229,6 +234,8 @@ class AudioPlaybackManager(
             _state.value = State.Error("Cannot create cache directory", t)
             return NetworklessPlayResult.Error(t)
         }
+
+        sweepTtsCacheDir(outDir)
 
         val safeExt = extension.trim().removePrefix(".").ifEmpty { "bin" }
         val file = File(outDir, "${fileNamePrefix}${System.currentTimeMillis()}.$safeExt")
@@ -515,6 +522,38 @@ class AudioPlaybackManager(
             }
         } catch (e: Exception) {
             Log.w(tag, "Failed to delete temp audio: ${f.absolutePath}", e)
+        }
+    }
+
+    private fun sweepTtsCacheDir(dir: File) {
+        try {
+            val files = dir.listFiles()?.filter { it.isFile }.orEmpty()
+            if (files.isEmpty()) return
+
+            val now = System.currentTimeMillis()
+
+            files.forEach { file ->
+                if ((now - file.lastModified()) > TTS_CACHE_MAX_AGE_MS) {
+                    try {
+                        file.delete()
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
+
+            val remaining = dir.listFiles()?.filter { it.isFile }.orEmpty()
+                .sortedByDescending { it.lastModified() }
+
+            if (remaining.size > TTS_CACHE_MAX_FILES) {
+                remaining.drop(TTS_CACHE_MAX_FILES).forEach { stale ->
+                    try {
+                        stale.delete()
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
+        } catch (t: Throwable) {
+            Log.w(tag, "Failed to sweep TTS cache directory", t)
         }
     }
 
