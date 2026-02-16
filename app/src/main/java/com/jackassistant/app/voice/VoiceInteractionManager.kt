@@ -48,6 +48,7 @@ class VoiceInteractionManager(
         scope = scope,
         connectionManager = connectionManager,
         keystoreManager = keystoreManager,
+        conversationContextStore = ConversationContextStore(appContext.applicationContext),
         markdownNoteStore = markdownNoteStore,
         intentRouter = RuleBasedIntentRouter(appContext.applicationContext),
         onTurnCompleted = { userTranscript, assistantText ->

@@ -5,6 +5,7 @@ import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.media.audiofx.AcousticEchoCanceler
 import android.os.Build
 import android.util.Log
 import kotlinx.coroutines.CancellationException
@@ -33,6 +34,7 @@ class Pcm16AudioRecorder(
     )
 
     private var audioRecord: AudioRecord? = null
+    private var acousticEchoCanceler: AcousticEchoCanceler? = null
     private val isRunning = AtomicBoolean(false)
 
     val config: Config = Config()
@@ -57,6 +59,7 @@ class Pcm16AudioRecorder(
                 }
 
                 preferBluetoothMicIfAvailable(record)
+                enableAcousticEchoCancelerIfAvailable(record)
 
                 record.startRecording()
                 if (record.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
@@ -105,6 +108,12 @@ class Pcm16AudioRecorder(
         audioRecord = null
 
         try {
+            try {
+                acousticEchoCanceler?.release()
+            } catch (_: Throwable) {
+            }
+            acousticEchoCanceler = null
+
             record?.let {
                 try {
                     if (it.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
@@ -122,6 +131,21 @@ class Pcm16AudioRecorder(
             }
         } finally {
             isRunning.set(false)
+        }
+    }
+
+    private fun enableAcousticEchoCancelerIfAvailable(record: AudioRecord) {
+        try {
+            if (!AcousticEchoCanceler.isAvailable()) return
+            val sessionId = record.audioSessionId
+            if (sessionId <= 0) return
+
+            acousticEchoCanceler = AcousticEchoCanceler.create(sessionId)?.apply {
+                enabled = true
+            }
+            Log.d(tag, "AcousticEchoCanceler attached sessionId=$sessionId enabled=${acousticEchoCanceler?.enabled == true}")
+        } catch (t: Throwable) {
+            Log.w(tag, "Failed to attach AcousticEchoCanceler", t)
         }
     }
 

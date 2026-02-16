@@ -118,6 +118,7 @@ app/src/main/assets/models/
 - **Rolling percentiles:** `LatencyTelemetry` keeps a rolling window and logs summary every 10 samples:
 	- `metric=<name> n=<window_count> total=<total_count> min=<ms> p50=<ms> p90=<ms> p95=<ms> max=<ms>`
 	- Metrics now recorded: `wake_to_listening_ms`, `turn_claude_first_delta_ms`, `turn_tts_first_byte_ms`, `turn_first_playback_ms`, `turn_total_ms`
+	- Tool metrics: `tool_execution_ms`, `tool_followup_claude_ms`, `tool_roundtrip_ms`, `tool_call_count`, `tool_rounds_per_turn`
 	- Endpointing mode counters: `endpointing_mode_count_default`, `endpointing_mode_count_high_confidence`, `endpointing_mode_count_fast`
 	- Settings now includes one-tap reset: **Latency debug → Reset telemetry counters**
 - **Definitions:**
@@ -223,6 +224,106 @@ app/src/main/assets/models/
 	- Default partial/final confidence
 	- Prewarm-on-undecided and prewarm-on-complex toggles
 
+## Conversation Continuity (2026-02-15)
+- **Goal:** preserve conversational context across wake cycles for natural follow-ups.
+- **Store:** `app/src/main/java/com/jackassistant/app/voice/ConversationContextStore.kt`
+- **Behavior:** restores up to 20 recent turns on orchestrator start and expires context after ~30 minutes of inactivity.
+- **Integration:** wired through `VoiceInteractionManager` into `VoiceLoopOrchestrator`; context is persisted after completed turns (FAST/FULL paths).
+
+## Claude Tool Use / Function Calling (2026-02-15)
+- **Client updates:** `ClaudeStreamingClient` now sends `tools` + `tool_choice=auto`, parses `tool_use` blocks from SSE, and supports tool follow-up calls with `tool_result` blocks.
+- **Execution layer:** `AssistantToolExecutor` added for local tool fulfillment:
+	- `set_timer` → `AlarmManager`
+	- `send_text` → SMS intent draft
+	- `check_weather` → Open-Meteo lookup
+	- `create_calendar_event` → Calendar insert intent
+	- `control_media` → media key dispatch
+- **Orchestration:** full `tool_use -> local execution -> tool_result -> final Claude response` round-trip is now active before TTS playback.
+- **Guardrail:** tool loop is bounded (`MAX_TOOL_ROUNDS_PER_TURN = 2`) to prevent recursive tool-call loops.
+
+## Media Button Wake Trigger (2026-02-15)
+- **Receiver:** `JackMediaButtonReceiver` registered for `ACTION_MEDIA_BUTTON`.
+- **Trigger pattern:** accepts long-press or double-tap on headset hook / play-pause key as a secondary wake trigger.
+- **Behavior:** starts `JackStreamingService` wake-triggered voice session without requiring wake word detection.
+
+## Latency Debug UX Improvements (2026-02-15)
+- **Settings panel:** `SettingsScreen` latency cards now include:
+	- friendly metric labels (fallback to raw key),
+	- one-line metric descriptions,
+	- badge indicating metric type (`Latency` vs `Count`),
+	- explicit ordering that surfaces tool metrics near core turn metrics.
+
+## Streaming Interruption Earcon (2026-02-15)
+- **Goal:** improve interruption UX by confirming barge-in acceptance with immediate audible feedback.
+- **Implementation:** `BargeInEarconPlayer` plays a short acknowledgment tone when barge-in is accepted and active turn cancellation begins.
+- **Config:** user toggle in Settings (`assistant_barge_in_earcon_enabled`).
+
+## Assistant Personalization + Context Injection (2026-02-15)
+- **Settings module:** `AssistantRuntimeSettings` (SharedPreferences-backed in `jack_user_settings`).
+- **User controls:**
+	- TTS voice selection (`alloy`, `echo`, `fable`, `onyx`, `nova`, `shimmer`)
+	- Personality preset (`formal`, `casual`, `pirate`)
+	- Proactive local-context injection toggle
+	- Offline FAST-response TTS fallback toggle
+- **Prompt behavior:** orchestrator now builds a dynamic Claude system prompt with personality style and optional context (day/time/timezone/battery + coarse location when permission is available).
+- **New toggles:** offline STT fallback + notification readout on headset routes.
+
+## Warm Claude Continuation (2026-02-15)
+- **Goal:** reduce first-token latency across turns.
+- **Implementation:** `VoiceLoopOrchestrator` now triggers throttled Claude warmup calls (`claudeClient.warmup(...)`) when transitioning to listening and on startup.
+- **Telemetry:** warmup duration recorded as `claude_warmup_ms`.
+
+## Offline STT Fallback (2026-02-15)
+- **Implementation:** `OfflineSttFallbackRecognizer` uses Android offline speech recognition (`SpeechRecognizer` + `EXTRA_PREFER_OFFLINE`) when realtime STT startup fails.
+- **Behavior:** if transcript is recognized, FAST local intents still execute; complex requests get a concise offline capability response.
+
+## Notification Readout (2026-02-15)
+- **Service:** `NotificationReadoutService` (`NotificationListenerService`) reads incoming notification previews aloud when enabled.
+- **Route gating:** readout occurs only on headset/Bluetooth output routes.
+- **Manifest:** notification listener service declaration added; user must grant notification access in Android settings.
+
+## Offline FAST TTS Fallback (2026-02-15)
+- **Scope:** local FAST responses only (when cloud TTS cannot enqueue any chunk).
+- **Implementation:** `OfflineTtsSpeaker` uses Android `TextToSpeech` as a resilient no-network fallback.
+- **Behavior:** if OpenAI TTS fails before first audio chunk, orchestrator speaks FAST response via local TTS when enabled.
+
+## Recorder Echo-Cancel Upgrade (2026-02-15)
+- **Implementation:** `Pcm16AudioRecorder` now attaches `AcousticEchoCanceler` to the active `AudioRecord` session when available.
+- **Goal:** reduce speaker-route self-echo pickup and improve STT robustness.
+
+## Conversation Share Command (2026-02-15)
+- **Tool:** `share_last_conversation` added to Claude tool definitions.
+- **Execution:** `AssistantToolExecutor` reads latest markdown note and opens Android share sheet (`ACTION_SEND`) with user + assistant preview text.
+- **Voice UX:** enables commands like “share last conversation” through the existing tool-use pipeline.
+- **FAST local fallback:** `RuleBasedIntentRouter` + `LocalFastPathResponder` now support local `share_last_conversation` intent detection/execution so sharing works without cloud/tool round-trip.
+
+## Wake Calibration Wizard (2026-02-15)
+- **Backend:** `WakeCalibrationWizard` records mic input and runs ONNX wake model to capture five wake probability samples.
+- **UI:** Settings → Voice now includes a calibration wizard card with one-tap start, captured probability list, visual probability bars, guidance text, and auto-suggested threshold.
+- **Apply flow:** suggested threshold writes to `WakeWordCalibration.saveCustom(...)`, preserving smoothing/refractory settings.
+
+## Ship Readiness Checklist (2026-02-15)
+- **Release handoff docs:**
+	- `docs/release_notes_2026-02-15.md`
+	- `docs/manual_qa_script_2026-02-15.md`
+	- `docs/qa_run_sheet_2026-02-15.md`
+	- `docs/qa_run_sheet_2026-02-15.csv`
+- **Hands-free lifecycle:** verify wake detection → listening → speaking → return-to-wake loop on speaker, wired, and Bluetooth routes.
+- **Barge-in UX:** during assistant speech, confirm interruption acceptance reliably stops playback and plays earcon when enabled.
+- **Continuity:** verify follow-up question after re-wake reuses recent context within 30 minutes and expires context after inactivity TTL.
+- **Tool path:** run one command each for timer, SMS draft, weather, calendar, media control, and share-last-conversation; confirm expected Android intents open.
+- **FAST fallback behavior:** with network off, confirm local FAST responses still speak via offline TTS fallback when cloud TTS is unavailable.
+- **Wake calibration:** run 5-sample wizard, apply suggested threshold, restart wake service, and verify trigger quality improvement.
+- **Telemetry sanity:** check Latency debug panel shows turn + tool metrics and reset works.
+- **Build environment note:** local compile in this workspace is currently blocked until `JAVA_HOME` is configured.
+
+## Prioritized Backlog (Post-Ship)
+1. **Multi-turn warm continuation** — keep Claude conversation/session warm across turns to reduce repeated first-token latency.
+2. **Offline local STT fallback** — add quantized ONNX Whisper path for no-network transcription resilience.
+3. **Notification readout** — optional `NotificationListenerService` for earbud-first spoken alerts.
+4. **Location-aware context** — inject coarse location/time-to-destination context for nearby/traffic queries.
+5. **Wake calibration analytics polish** — add visual distribution chart + false-positive guidance in wizard.
+
 ## Task History
 - **2026-02-13** — Wave 1: Voice loop (AudioPlaybackManager, STT, LLM, TTS, VoiceInteractionManager). BUILD SUCCESSFUL.
 - **2026-02-13** — Wave 2: Wake word, NoteClassifier, NoteDao search, auto-save. BUILD SUCCESSFUL. (First attempt had phantom code — re-dispatched with verify-on-disk.)
@@ -238,3 +339,22 @@ app/src/main/assets/models/
 - **2026-02-15** — Settings expansion: added high-granularity routing controls (toggles + confidence sliders + prewarm policies) backed by `RoutingSettings` and wired live into router/orchestrator.
 - **2026-02-15** — Stability fixes: eliminated duplicate STT delta/final emission in `ConnectionManager` fallback parsing path, made Claude SSE retries rebuild request/body each attempt, replaced hard 60s streaming session cutoff with inactivity-aware stop logic, and gated wake-word detector restart until `JackStreamingService` interaction is inactive to reduce mic contention.
 - **2026-02-15** — Reliability follow-up: voice turns now refresh cached API keys each turn (handles in-session key rotation), TTS chunk stream failures are isolated via supervisor scope (prevents whole-turn cancellation on late chunk errors), and `AudioPlaybackManager` now sweeps `cacheDir/tts` by age and file count to prevent unbounded cache growth.
+- **2026-02-15** — Conversation continuity shipped: recent turn context now persists across wake cycles (20-turn window, ~30-minute inactivity TTL) and auto-restores on orchestrator start.
+- **2026-02-15** — Tool-use shipped end-to-end: Claude `tool_use` support added with local execution for timer/SMS/weather/calendar/media and full `tool_result` follow-up to obtain final spoken Claude response.
+- **2026-02-15** — Safety/observability follow-up: bounded tool rounds per turn (`MAX_TOOL_ROUNDS_PER_TURN=2`) and added tool telemetry (`tool_execution_ms`, `tool_followup_claude_ms`, `tool_roundtrip_ms`, `tool_call_count`, `tool_rounds_per_turn`).
+- **2026-02-15** — Hands-free control improvement: media-button receiver added as secondary wake trigger (double-tap/long-press headset controls).
+- **2026-02-15** — Settings latency debug readability upgrade: metric labels/descriptions/badges added and tool metrics surfaced with explicit ordering.
+- **2026-02-15** — Barge-in UX upgrade: short earcon feedback added on accepted interruption, configurable in Settings.
+- **2026-02-15** — Personalization shipped: configurable OpenAI TTS voice + Claude personality presets with runtime persistence.
+- **2026-02-15** — Prompt quality upgrade: proactive local context (day/time/timezone/battery) is now injected into Claude system prompt when enabled.
+- **2026-02-15** — FAST resilience upgrade: Android `TextToSpeech` fallback added when cloud TTS fails to start.
+- **2026-02-15** — Audio input hardening: `AcousticEchoCanceler` attached to `AudioRecord` session when available.
+- **2026-02-15** — Conversation export/share shipped via Claude tool: latest markdown conversation can be shared through Android share sheet.
+- **2026-02-15** — Wake calibration wizard shipped in Settings: captures 5 wake detections and suggests/apply threshold automatically.
+- **2026-02-15** — Share command resilience upgrade: local FAST route for “share last conversation” added in router/responder so sharing works even without cloud tool round-trip.
+- **2026-02-15** — Release prep pass: added explicit ship-readiness smoke checklist and prioritized post-ship backlog.
+- **2026-02-15** — Multi-turn warm continuation shipped: throttled Claude warmup on listening transitions to reduce repeated first-token cold starts.
+- **2026-02-15** — Offline STT fallback shipped: Android offline speech recognition path added when realtime STT cannot start.
+- **2026-02-15** — Notification readout shipped: notification listener service now reads incoming notifications on headset/Bluetooth routes when enabled.
+- **2026-02-15** — Location-aware context shipped: proactive prompt context now includes coarse approximate location when permission exists.
+- **2026-02-15** — Wake calibration analytics polish shipped: probability bars + guidance added to calibration wizard.

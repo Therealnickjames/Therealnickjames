@@ -1,5 +1,7 @@
 package com.jackassistant.app.routing
 
+import android.content.Context
+import android.content.Intent
 import com.jackassistant.app.data.repository.MarkdownNoteStore
 import java.math.BigDecimal
 import java.math.MathContext
@@ -12,6 +14,7 @@ import java.time.format.DateTimeFormatter
 import java.util.Locale
 
 class LocalFastPathResponder(
+    private val appContext: Context,
     private val markdownNoteStore: MarkdownNoteStore,
 ) {
 
@@ -59,8 +62,40 @@ class LocalFastPathResponder(
                 resolveNoteReadbackNavigation(normalized)
             }
 
+            detectedIntent == "share_last_conversation" || isShareConversationIntent(normalized) -> {
+                resolveShareLastConversation()
+            }
+
             else -> null
         }
+    }
+
+    private fun resolveShareLastConversation(): String {
+        val latest = markdownNoteStore.search(limit = 1).firstOrNull()
+            ?: return "I can't find a recent conversation to share yet."
+
+        val shareText = buildString {
+            appendLine("Jack conversation")
+            appendLine("Topic: ${latest.topic}")
+            appendLine("Date: ${latest.isoDate}")
+            appendLine()
+            appendLine("You: ${latest.transcriptInPreview}")
+            appendLine()
+            appendLine("Jack: ${latest.transcriptOutPreview}")
+        }.trim()
+
+        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_SUBJECT, "Jack conversation")
+            putExtra(Intent.EXTRA_TEXT, shareText)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        val chooser = Intent.createChooser(shareIntent, "Share last conversation").apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        appContext.startActivity(chooser)
+
+        return "Opened share sheet for your latest conversation."
     }
 
     private fun resolveNoteReadback(normalized: String): String {
@@ -275,6 +310,18 @@ class LocalFastPathResponder(
             text == "next" ||
             text == "skip" ||
             text == "repeat"
+    }
+
+    private fun isShareConversationIntent(text: String): Boolean {
+        val hasShareVerb = text.contains("share") || text.contains("send")
+        val hasConversationTarget =
+            text.contains("last conversation") ||
+                text.contains("latest conversation") ||
+                text.contains("this conversation") ||
+                text.contains("last chat") ||
+                text.contains("latest chat")
+
+        return hasShareVerb && hasConversationTarget
     }
 
     private fun isRepeatCommand(text: String): Boolean {

@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.background
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -21,6 +22,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.fragment.app.FragmentActivity
 import com.jackassistant.app.R
 import com.jackassistant.app.audio.AudioConstants
@@ -32,13 +34,16 @@ import com.jackassistant.app.security.getAnthropicApiKey
 import com.jackassistant.app.security.getOpenAiApiKey
 import com.jackassistant.app.security.saveAnthropicApiKey
 import com.jackassistant.app.security.saveOpenAiApiKey
+import com.jackassistant.app.voice.AssistantRuntimeSettings
 import com.jackassistant.app.voice.LatencyTelemetry
 import com.jackassistant.app.wakeword.WakeWordCalibration
+import com.jackassistant.app.wakeword.WakeCalibrationWizard
 import com.jackassistant.app.wakeword.WakeWordService
 import kotlinx.coroutines.launch
 import androidx.compose.runtime.rememberCoroutineScope
 import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
+import java.util.Locale
 
 @Composable
 fun SettingsScreen() {
@@ -74,6 +79,66 @@ fun SettingsScreen() {
     var silenceThresholdDbfs by remember {
         mutableFloatStateOf(userPrefs.getFloat("silence_threshold_dbfs", AudioConstants.DEFAULT_SILENCE_THRESHOLD_DBFS))
     }
+    var assistantTtsVoice by remember {
+        mutableStateOf(
+            userPrefs.getString(
+                AssistantRuntimeSettings.KEY_TTS_VOICE,
+                AssistantRuntimeSettings.DEFAULT.ttsVoice,
+            ) ?: AssistantRuntimeSettings.DEFAULT.ttsVoice,
+        )
+    }
+    var assistantPersonality by remember {
+        mutableStateOf(
+            userPrefs.getString(
+                AssistantRuntimeSettings.KEY_PERSONALITY,
+                AssistantRuntimeSettings.DEFAULT.personality,
+            ) ?: AssistantRuntimeSettings.DEFAULT.personality,
+        )
+    }
+    var proactiveContextEnabled by remember {
+        mutableStateOf(
+            userPrefs.getBoolean(
+                AssistantRuntimeSettings.KEY_PROACTIVE_CONTEXT_ENABLED,
+                AssistantRuntimeSettings.DEFAULT.proactiveContextEnabled,
+            )
+        )
+    }
+    var offlineFastTtsFallbackEnabled by remember {
+        mutableStateOf(
+            userPrefs.getBoolean(
+                AssistantRuntimeSettings.KEY_OFFLINE_FAST_TTS_FALLBACK_ENABLED,
+                AssistantRuntimeSettings.DEFAULT.offlineFastTtsFallbackEnabled,
+            )
+        )
+    }
+    var offlineSttFallbackEnabled by remember {
+        mutableStateOf(
+            userPrefs.getBoolean(
+                AssistantRuntimeSettings.KEY_OFFLINE_STT_FALLBACK_ENABLED,
+                AssistantRuntimeSettings.DEFAULT.offlineSttFallbackEnabled,
+            )
+        )
+    }
+    var bargeInEarconEnabled by remember {
+        mutableStateOf(
+            userPrefs.getBoolean(
+                AssistantRuntimeSettings.KEY_BARGE_IN_EARCON_ENABLED,
+                AssistantRuntimeSettings.DEFAULT.bargeInEarconEnabled,
+            )
+        )
+    }
+    var notificationReadoutEnabled by remember {
+        mutableStateOf(
+            userPrefs.getBoolean(
+                AssistantRuntimeSettings.KEY_NOTIFICATION_READOUT_ENABLED,
+                AssistantRuntimeSettings.DEFAULT.notificationReadoutEnabled,
+            )
+        )
+    }
+    var calibrationInProgress by remember { mutableStateOf(false) }
+    var calibrationSamples by remember { mutableStateOf(emptyList<Float>()) }
+    var calibrationSuggestedThreshold by remember { mutableStateOf<Float?>(null) }
+    var calibrationError by remember { mutableStateOf<String?>(null) }
 
     var fastPathMinConfidence by remember {
         mutableFloatStateOf(
@@ -344,8 +409,217 @@ fun SettingsScreen() {
 
         SettingsSection(title = stringResource(R.string.voice_settings)) {
             Column(verticalArrangement = Arrangement.spacedBy(18.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Assistant personalization",
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+
+                    LabeledDropdownSetting(
+                        label = "TTS voice",
+                        value = assistantTtsVoice,
+                        options = AssistantRuntimeSettings.SUPPORTED_VOICES,
+                        helper = "Choose the OpenAI voice used for spoken responses.",
+                        onSelected = {
+                            assistantTtsVoice = it
+                            userPrefs.edit().putString(AssistantRuntimeSettings.KEY_TTS_VOICE, it).apply()
+                        },
+                    )
+
+                    LabeledDropdownSetting(
+                        label = "Personality",
+                        value = assistantPersonality,
+                        options = AssistantRuntimeSettings.SUPPORTED_PERSONALITIES,
+                        helper = "Controls Jack's base response style.",
+                        onSelected = {
+                            assistantPersonality = it
+                            userPrefs.edit().putString(AssistantRuntimeSettings.KEY_PERSONALITY, it).apply()
+                        },
+                    )
+
+                    SettingSwitch(
+                        title = "Inject local context",
+                        subtitle = "Adds day/time/timezone/battery context to Claude prompts.",
+                        checked = proactiveContextEnabled,
+                        onCheckedChange = {
+                            proactiveContextEnabled = it
+                            userPrefs.edit().putBoolean(AssistantRuntimeSettings.KEY_PROACTIVE_CONTEXT_ENABLED, it).apply()
+                        },
+                    )
+
+                    SettingSwitch(
+                        title = "Offline TTS fallback for FAST responses",
+                        subtitle = "Uses Android TextToSpeech when cloud TTS cannot be reached.",
+                        checked = offlineFastTtsFallbackEnabled,
+                        onCheckedChange = {
+                            offlineFastTtsFallbackEnabled = it
+                            userPrefs.edit().putBoolean(
+                                AssistantRuntimeSettings.KEY_OFFLINE_FAST_TTS_FALLBACK_ENABLED,
+                                it,
+                            ).apply()
+                        },
+                    )
+
+                    SettingSwitch(
+                        title = "Offline STT fallback",
+                        subtitle = "Uses Android offline speech recognition if realtime STT cannot start.",
+                        checked = offlineSttFallbackEnabled,
+                        onCheckedChange = {
+                            offlineSttFallbackEnabled = it
+                            userPrefs.edit().putBoolean(
+                                AssistantRuntimeSettings.KEY_OFFLINE_STT_FALLBACK_ENABLED,
+                                it,
+                            ).apply()
+                        },
+                    )
+
+                    SettingSwitch(
+                        title = "Barge-in listening earcon",
+                        subtitle = "Plays a short acknowledgement tone when interruption is accepted.",
+                        checked = bargeInEarconEnabled,
+                        onCheckedChange = {
+                            bargeInEarconEnabled = it
+                            userPrefs.edit().putBoolean(AssistantRuntimeSettings.KEY_BARGE_IN_EARCON_ENABLED, it).apply()
+                        },
+                    )
+
+                    SettingSwitch(
+                        title = "Read notifications on earbuds",
+                        subtitle = "Speaks incoming notification previews when headset output is connected and notification access is granted.",
+                        checked = notificationReadoutEnabled,
+                        onCheckedChange = {
+                            notificationReadoutEnabled = it
+                            userPrefs.edit().putBoolean(AssistantRuntimeSettings.KEY_NOTIFICATION_READOUT_ENABLED, it).apply()
+                        },
+                    )
+                }
+
                 // Wake word detection threshold
                 Column {
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                        ),
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = "Wake calibration wizard",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+
+                            Text(
+                                text = "Press start, then say \"Hey Jack\" five times. Jack will suggest a threshold from captured wake probabilities.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+
+                            OutlinedButton(
+                                onClick = {
+                                    if (calibrationInProgress) return@OutlinedButton
+
+                                    calibrationInProgress = true
+                                    calibrationError = null
+                                    calibrationSamples = emptyList()
+                                    calibrationSuggestedThreshold = null
+
+                                    coroutineScope.launch {
+                                        try {
+                                            val result = WakeCalibrationWizard.collectSamples(
+                                                context = context,
+                                                targetSamples = 5,
+                                                timeoutMs = 45_000L,
+                                            )
+                                            calibrationSamples = result.samples
+                                            calibrationSuggestedThreshold = result.suggestedThreshold
+                                        } catch (t: Throwable) {
+                                            calibrationError = t.message ?: "Calibration failed"
+                                        } finally {
+                                            calibrationInProgress = false
+                                        }
+                                    }
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                                enabled = !calibrationInProgress,
+                                shape = MaterialTheme.shapes.large,
+                            ) {
+                                Text(
+                                    text = if (calibrationInProgress) {
+                                        "Calibrating… speak 'Hey Jack' five times"
+                                    } else {
+                                        "Start wake calibration"
+                                    }
+                                )
+                            }
+
+                            if (calibrationSamples.isNotEmpty()) {
+                                Text(
+                                    text = "Captured: " + calibrationSamples.joinToString(
+                                        separator = ", ",
+                                    ) { String.format(Locale.US, "%.2f", it) },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                )
+
+                                WakeCalibrationBars(
+                                    samples = calibrationSamples,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            }
+
+                            calibrationSuggestedThreshold?.let { suggested ->
+                                Text(
+                                    text = "Suggested threshold: ${String.format(Locale.US, "%.2f", suggested)}",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                )
+
+                                Text(
+                                    text = wakeCalibrationGuidance(
+                                        samples = calibrationSamples,
+                                        suggestedThreshold = suggested,
+                                    ),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+
+                                Button(
+                                    onClick = {
+                                        wakeWordCalibrationProfile = WakeWordCalibration.ProfileId.CUSTOM
+                                        wakeWordSensitivity = suggested
+                                        WakeWordCalibration.saveCustom(
+                                            prefs = userPrefs,
+                                            threshold = suggested,
+                                            smoothingFrames = wakeWordSmoothingFrames.toInt(),
+                                            refractoryMs = wakeWordRefractoryMs,
+                                        )
+                                    },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    shape = MaterialTheme.shapes.large,
+                                ) {
+                                    Text(text = "Apply suggested threshold")
+                                }
+                            }
+
+                            if (!calibrationError.isNullOrBlank()) {
+                                Text(
+                                    text = calibrationError ?: "Calibration failed",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.error,
+                                )
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(8.dp))
+
                     Text(
                         text = "Wake calibration preset",
                         style = MaterialTheme.typography.bodyLarge,
@@ -958,9 +1232,46 @@ fun SettingsScreen() {
                         "turn_tts_first_byte_ms" to 2,
                         "turn_first_playback_ms" to 3,
                         "turn_total_ms" to 4,
-                        "endpointing_mode_count_default" to 5,
-                        "endpointing_mode_count_high_confidence" to 6,
-                        "endpointing_mode_count_fast" to 7,
+                        "tool_execution_ms" to 5,
+                        "tool_followup_claude_ms" to 6,
+                        "tool_roundtrip_ms" to 7,
+                        "tool_call_count" to 8,
+                        "tool_rounds_per_turn" to 9,
+                        "endpointing_mode_count_default" to 10,
+                        "endpointing_mode_count_high_confidence" to 11,
+                        "endpointing_mode_count_fast" to 12,
+                    )
+
+                    val metricLabels = mapOf(
+                        "wake_to_listening_ms" to "Wake to listening",
+                        "turn_claude_first_delta_ms" to "Claude first token",
+                        "turn_tts_first_byte_ms" to "TTS first audio byte",
+                        "turn_first_playback_ms" to "First playback start",
+                        "turn_total_ms" to "Total turn",
+                        "tool_execution_ms" to "Tool execution",
+                        "tool_followup_claude_ms" to "Claude follow-up after tools",
+                        "tool_roundtrip_ms" to "Tool round-trip total",
+                        "tool_call_count" to "Tool calls per turn",
+                        "tool_rounds_per_turn" to "Tool rounds per turn",
+                        "endpointing_mode_count_default" to "Endpointing mode: default",
+                        "endpointing_mode_count_high_confidence" to "Endpointing mode: high confidence",
+                        "endpointing_mode_count_fast" to "Endpointing mode: fast",
+                    )
+
+                    val metricDescriptions = mapOf(
+                        "wake_to_listening_ms" to "Time from wake detection to active listening state.",
+                        "turn_claude_first_delta_ms" to "Delay from final transcript to first Claude token.",
+                        "turn_tts_first_byte_ms" to "Delay from turn start to first TTS audio byte.",
+                        "turn_first_playback_ms" to "Delay from turn start to first audible playback.",
+                        "turn_total_ms" to "End-to-end user turn latency.",
+                        "tool_execution_ms" to "Local tool execution time before follow-up response.",
+                        "tool_followup_claude_ms" to "Claude follow-up latency after tool results are sent.",
+                        "tool_roundtrip_ms" to "Total tool call round-trip latency in a turn.",
+                        "tool_call_count" to "Number of tool calls requested in a turn.",
+                        "tool_rounds_per_turn" to "How many tool-use loops were needed in a turn.",
+                        "endpointing_mode_count_default" to "How often default endpointing mode is selected.",
+                        "endpointing_mode_count_high_confidence" to "How often high-confidence endpointing mode is selected.",
+                        "endpointing_mode_count_fast" to "How often fast endpointing mode is selected.",
                     )
 
                     latencySnapshots
@@ -971,7 +1282,21 @@ fun SettingsScreen() {
                             )
                         )
                         .forEach { snapshot ->
-                        val isCountMetric = snapshot.metric.startsWith("endpointing_mode_count_")
+                        val isCounterMetric =
+                            snapshot.metric.startsWith("endpointing_mode_count_") ||
+                                snapshot.metric == "tool_call_count" ||
+                                snapshot.metric == "tool_rounds_per_turn"
+                        val badgeLabel = if (isCounterMetric) "Count" else "Latency"
+                        val badgeContainerColor = if (isCounterMetric) {
+                            MaterialTheme.colorScheme.secondaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.primaryContainer
+                        }
+                        val badgeTextColor = if (isCounterMetric) {
+                            MaterialTheme.colorScheme.onSecondaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.onPrimaryContainer
+                        }
 
                         Card(
                             modifier = Modifier.fillMaxWidth(),
@@ -985,16 +1310,46 @@ fun SettingsScreen() {
                                     .padding(12.dp),
                                 verticalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
-                                Text(
-                                    text = snapshot.metric,
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                )
-                                if (isCountMetric) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        text = metricLabels[snapshot.metric] ?: snapshot.metric,
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    Surface(
+                                        color = badgeContainerColor,
+                                        contentColor = badgeTextColor,
+                                        shape = RoundedCornerShape(999.dp),
+                                    ) {
+                                        Text(
+                                            text = badgeLabel,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                        )
+                                    }
+                                }
+                                metricDescriptions[snapshot.metric]?.let { description ->
+                                    Text(
+                                        text = description,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                if (isCounterMetric) {
                                     Text(
                                         text = "count=${snapshot.totalCount}  window=${snapshot.sampleCount}",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurface,
+                                    )
+                                    Text(
+                                        text = "p50=${snapshot.p50Ms}  p90=${snapshot.p90Ms}  p95=${snapshot.p95Ms}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
                                 } else {
                                     Text(
@@ -1143,6 +1498,73 @@ fun ApiKeyField(
     )
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun LabeledDropdownSetting(
+    label: String,
+    value: String,
+    options: List<String>,
+    onSelected: (String) -> Unit,
+    helper: String? = null,
+) {
+    var expanded by remember { mutableStateOf(false) }
+
+    Column {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodyLarge,
+            color = MaterialTheme.colorScheme.onSurface,
+        )
+
+        if (!helper.isNullOrBlank()) {
+            Text(
+                text = helper,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+
+        Spacer(modifier = Modifier.height(6.dp))
+
+        ExposedDropdownMenuBox(
+            expanded = expanded,
+            onExpandedChange = { expanded = !expanded },
+        ) {
+            OutlinedTextField(
+                value = value.replaceFirstChar { if (it.isLowerCase()) it.titlecase(Locale.getDefault()) else it.toString() },
+                onValueChange = {},
+                readOnly = true,
+                trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = expanded) },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .menuAnchor(),
+                singleLine = true,
+            )
+
+            ExposedDropdownMenu(
+                expanded = expanded,
+                onDismissRequest = { expanded = false },
+            ) {
+                options.forEach { option ->
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                option.replaceFirstChar {
+                                    if (it.isLowerCase()) it.titlecase(Locale.getDefault()) else it.toString()
+                                }
+                            )
+                        },
+                        onClick = {
+                            onSelected(option)
+                            expanded = false
+                        },
+                    )
+                }
+            }
+        }
+    }
+}
+
 @Composable
 private fun SettingSwitch(
     title: String,
@@ -1256,5 +1678,78 @@ private fun LabeledLongSlider(
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.outline,
         )
+    }
+}
+
+@Composable
+private fun WakeCalibrationBars(
+    samples: List<Float>,
+    modifier: Modifier = Modifier,
+) {
+    if (samples.isEmpty()) return
+
+    val clamped = samples.map { it.coerceIn(0f, 1f) }
+
+    Column(modifier = modifier) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(78.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.Bottom,
+        ) {
+            clamped.forEach { value ->
+                val h = (12f + (value * 60f)).dp
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(h)
+                        .background(
+                            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.75f),
+                            shape = RoundedCornerShape(6.dp),
+                        ),
+                )
+            }
+        }
+
+        val min = clamped.minOrNull() ?: 0f
+        val max = clamped.maxOrNull() ?: 0f
+        val median = clamped.sorted().let { sorted -> sorted[sorted.size / 2] }
+
+        Text(
+            text = "min=${String.format(Locale.US, "%.2f", min)}  median=${String.format(Locale.US, "%.2f", median)}  max=${String.format(Locale.US, "%.2f", max)}",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+private fun wakeCalibrationGuidance(
+    samples: List<Float>,
+    suggestedThreshold: Float,
+): String {
+    if (samples.isEmpty()) {
+        return "No samples captured yet."
+    }
+
+    val min = samples.minOrNull() ?: suggestedThreshold
+    val max = samples.maxOrNull() ?: suggestedThreshold
+    val spread = (max - min).coerceAtLeast(0f)
+
+    return when {
+        max < 0.45f ->
+            "Wake confidence is low. Move closer to mic, reduce noise, and repeat calibration."
+
+        spread > 0.25f ->
+            "Confidence varies a lot between tries. Use the suggested threshold and test in your usual environment."
+
+        suggestedThreshold > 0.70f ->
+            "Suggested threshold is high; this reduces false wakes but may require a clearer trigger phrase."
+
+        suggestedThreshold < 0.45f ->
+            "Suggested threshold is low; this improves sensitivity but may increase false positives in noisy rooms."
+
+        else ->
+            "Calibration looks stable. Apply suggested threshold, then verify with a few real wake attempts."
     }
 }

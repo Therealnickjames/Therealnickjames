@@ -84,6 +84,15 @@ class RuleBasedIntentRouter(
             )
         }
 
+        if (isShareConversationIntent(text)) {
+            return RoutingDecision(
+                path = RoutingPath.FAST,
+                confidence = config.fastNoteReadbackConfidence,
+                detectedIntent = "share_last_conversation",
+                shouldPrewarm = false,
+            )
+        }
+
         // Strong indicators for complex requests; trigger prewarm as soon as we suspect FULL path.
         if (isLikelyComplexIntent(text)) {
             return RoutingDecision(
@@ -177,5 +186,17 @@ class RuleBasedIntentRouter(
             text == "next" ||
             text == "skip" ||
             text == "repeat"
+    }
+
+    private fun isShareConversationIntent(text: String): Boolean {
+        val hasShareVerb = text.contains("share") || text.contains("send")
+        val hasConversationTarget =
+            text.contains("last conversation") ||
+                text.contains("latest conversation") ||
+                text.contains("this conversation") ||
+                text.contains("last chat") ||
+                text.contains("latest chat")
+
+        return hasShareVerb && hasConversationTarget
     }
 }

@@ -1,8 +1,15 @@
 package com.jackassistant.app.voice
 
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.location.Location
+import android.location.LocationManager
+import android.os.BatteryManager
 import android.os.SystemClock
 import android.util.Log
+import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 import com.jackassistant.app.audio.AudioConstants
 import com.jackassistant.app.audio.AudioLevelEvent
@@ -25,7 +32,9 @@ import com.jackassistant.app.security.KeystoreResult
 import com.jackassistant.app.security.getAnthropicApiKey
 import com.jackassistant.app.security.getOpenAiApiKey
 import java.util.ArrayDeque
+import java.util.Calendar
 import java.util.Locale
+import java.util.TimeZone
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -55,6 +64,7 @@ class VoiceLoopOrchestrator(
     private val scope: CoroutineScope,
     private val connectionManager: ConnectionManager,
     private val keystoreManager: KeystoreManager,
+    private val conversationContextStore: ConversationContextStore,
     private val markdownNoteStore: MarkdownNoteStore,
     private val intentRouter: IntentRouter = DefaultIntentRouter(),
     private val onTurnCompleted: (suspend (userTranscript: String, assistantText: String) -> Unit)? = null,
@@ -98,6 +108,16 @@ class VoiceLoopOrchestrator(
         scope = scope,
     )
 
+    private val toolExecutor = AssistantToolExecutor(
+        appContext = this.appContext,
+        httpClient = connectionManager.httpClient,
+    )
+
+    private val offlineTtsSpeaker = OfflineTtsSpeaker(this.appContext)
+    private val offlineSttFallbackRecognizer = OfflineSttFallbackRecognizer(this.appContext)
+    private val bargeInEarconPlayer = BargeInEarconPlayer()
+    private val assistantPrefs = AssistantRuntimeSettings.prefs(this.appContext)
+
     val audioLevelEvents: Flow<AudioLevelEvent> = sttClient.audioLevelEvents
     val streamingTokenEvents: Flow<StreamingTokenEvent> = claudeClient.streamingTokenEvents
 
@@ -106,7 +126,10 @@ class VoiceLoopOrchestrator(
 
     private val conversationTurns = ArrayDeque<ConversationTurn>(/* initialCapacity= */ 12)
     private val recentAudioLevels = ArrayDeque<AudioLevelEvent>(/* initialCapacity= */ 48)
-    private val fastPathResponder = LocalFastPathResponder(markdownNoteStore)
+    private val fastPathResponder = LocalFastPathResponder(
+        appContext = this.appContext,
+        markdownNoteStore = markdownNoteStore,
+    )
     private val routingPrefs = RoutingSettings.prefs(this.appContext)
 
     private var mainJob: Job? = null
@@ -119,6 +142,14 @@ class VoiceLoopOrchestrator(
     // Cached for the current orchestrator run (set in start()).
     private var cachedOpenAiApiKey: String? = null
     private var cachedAnthropicApiKey: String? = null
+    private var lastClaudeWarmupAtMs: Long = 0L
+
+    private companion object {
+        const val MAX_CONVERSATION_CONTEXT_TURNS = 20
+        const val CONTEXT_INACTIVITY_TTL_MS = 30L * 60L * 1000L
+        const val MAX_TOOL_ROUNDS_PER_TURN = 2
+        const val CLAUDE_WARMUP_MIN_INTERVAL_MS = 90_000L
+    }
 
     fun start(activity: FragmentActivity? = null) {
         lastActivityForKeys = activity
@@ -147,6 +178,15 @@ class VoiceLoopOrchestrator(
                 prewarmedForCurrentUtterance = false
                 clearFastSpeculation(reason = "set-listening")
                 _state.value = State.Listening(partialTranscript = "")
+
+                val anthropicKey = cachedAnthropicApiKey
+                if (!anthropicKey.isNullOrBlank()) {
+                    val cfg = AssistantRuntimeSettings.load(assistantPrefs)
+                    maybeWarmClaude(
+                        anthropicApiKey = anthropicKey,
+                        systemPrompt = buildSystemPrompt(cfg),
+                    )
+                }
             }
 
             fun maybeStartFastSpeculation(
@@ -185,12 +225,14 @@ class VoiceLoopOrchestrator(
                 }
 
                 val openAiKey = cachedOpenAiApiKey ?: return
+                val assistantConfig = AssistantRuntimeSettings.load(assistantPrefs)
                 clearFastSpeculation(reason = "replace")
 
                 val stream = ttsClient.startSynthesizeOpusStream(
                     text = local,
                     openAiApiKey = openAiKey,
                     scope = this@VoiceLoopOrchestrator.scope,
+                    voice = assistantConfig.ttsVoice,
                 )
 
                 activeFastSpeculation = FastSpeculation(
@@ -253,6 +295,18 @@ class VoiceLoopOrchestrator(
             }
 
             try {
+                val restoredContext = conversationContextStore.loadRecentTurns(
+                    maxTurns = MAX_CONVERSATION_CONTEXT_TURNS,
+                    inactivityTtlMs = CONTEXT_INACTIVITY_TTL_MS,
+                )
+                synchronized(conversationTurns) {
+                    conversationTurns.clear()
+                    restoredContext.forEach { conversationTurns.addLast(it) }
+                }
+                if (restoredContext.isNotEmpty()) {
+                    Log.d(tag, "Restored ${restoredContext.size} prior conversation turn(s)")
+                }
+
                 // Cache API keys once per orchestrator run (avoid prompting/keystore I/O per request).
                 cachedAnthropicApiKey = when (val r = keystoreManager.getAnthropicApiKey(activity = lastActivityForKeys)) {
                     is KeystoreResult.Success<String> -> r.data
@@ -270,10 +324,54 @@ class VoiceLoopOrchestrator(
                     }
                 }
 
+                val assistantConfig = AssistantRuntimeSettings.load(assistantPrefs)
                 setListening()
+
+                maybeWarmClaude(
+                    anthropicApiKey = cachedAnthropicApiKey.orEmpty(),
+                    systemPrompt = buildSystemPrompt(assistantConfig),
+                    force = true,
+                )
 
                 val ok = sttClient.start()
                 if (!ok) {
+                    if (assistantConfig.offlineSttFallbackEnabled) {
+                        val offlineTranscript = offlineSttFallbackRecognizer.listenOnce()
+                        if (!offlineTranscript.isNullOrBlank()) {
+                            val finalDecision = intentRouter.onPartialTranscript(
+                                partial = offlineTranscript,
+                                isFinal = true,
+                            )
+                            maybeApplyAdaptiveEndpointing(offlineTranscript, finalDecision)
+
+                            if (finalDecision.path == RoutingPath.FAST) {
+                                val local = fastPathResponder.tryRespond(
+                                    transcript = offlineTranscript,
+                                    detectedIntent = finalDecision.detectedIntent,
+                                )
+
+                                if (!local.isNullOrBlank()) {
+                                    playAssistantText(offlineTranscript, local)
+                                    return@launch
+                                }
+                            }
+
+                            _state.value = State.Speaking(finalTranscript = offlineTranscript)
+                            val fallbackText = "I'm offline right now. I can handle quick local commands, but this request needs network access."
+                            offlineTtsSpeaker.speak(fallbackText)
+                            updateAndPersistConversationContext(
+                                userTranscript = offlineTranscript,
+                                assistantText = fallbackText,
+                            )
+                            try {
+                                onTurnCompleted?.invoke(offlineTranscript, fallbackText)
+                            } catch (t: Throwable) {
+                                Log.w(tag, "onTurnCompleted failed", t)
+                            }
+                            return@launch
+                        }
+                    }
+
                     _state.value = State.Error("Failed to start microphone streaming")
                     return@launch
                 }
@@ -400,11 +498,23 @@ class VoiceLoopOrchestrator(
         } catch (_: Throwable) {
         }
 
+        try {
+            offlineTtsSpeaker.shutdown()
+        } catch (_: Throwable) {
+        }
+
         _state.value = State.Idle
     }
 
     private fun interruptActiveTurn(reason: String) {
         clearFastSpeculation(reason = reason)
+
+        if (reason == "barge-in") {
+            val cfg = AssistantRuntimeSettings.load(assistantPrefs)
+            if (cfg.bargeInEarconEnabled) {
+                bargeInEarconPlayer.play()
+            }
+        }
 
         val job = activeTurnJob
         if (job?.isActive == true) {
@@ -498,6 +608,8 @@ class VoiceLoopOrchestrator(
         _state.value = State.Thinking(finalTranscript = transcript)
 
         refreshCachedApiKeysIfPossible()
+        val assistantConfig = AssistantRuntimeSettings.load(assistantPrefs)
+        val systemPrompt = buildSystemPrompt(assistantConfig)
 
         val fastPathMinConfidence = RoutingSettings.load(routingPrefs).fastPathMinConfidence
 
@@ -544,9 +656,10 @@ class VoiceLoopOrchestrator(
 
         Log.d(tag, "route_selected path=FULL intent=${routingDecision.detectedIntent} confidence=${routingDecision.confidence}")
 
-        val context = conversationTurns.toList().takeLast(10)
+        val context = conversationTurns.toList().takeLast(MAX_CONVERSATION_CONTEXT_TURNS)
 
         val assistantFullText = StringBuilder()
+        var toolUsesFromModel: List<ClaudeStreamingClient.ToolUse> = emptyList()
         val sentenceChunker = SentenceChunker()
 
         val openAiKey = cachedOpenAiApiKey
@@ -573,6 +686,7 @@ class VoiceLoopOrchestrator(
                         text = clean,
                         openAiApiKey = openAiKey,
                         scope = ttsScope,
+                        voice = assistantConfig.ttsVoice,
                         onFirstAudioByte = {
                             firstTtsByteNanos.compareAndSet(0L, SystemClock.elapsedRealtimeNanos())
                         },
@@ -612,34 +726,89 @@ class VoiceLoopOrchestrator(
             }
 
             try {
-                claudeClient.streamMessage(
-                    message = transcript,
-                    conversationContext = context,
-                    anthropicApiKey = anthropicKey,
-                ).collect { ev ->
-                    if (ev.isComplete) {
-                        assistantFullText.setLength(0)
-                        assistantFullText.append(ev.fullText)
-
-                        val tail = sentenceChunker.flushRemainder()
-                        if (tail.isNotBlank()) {
-                            sentences.trySend(tail)
+                suspend fun collectClaudeStream(events: Flow<ClaudeStreamingClient.DeltaEvent>) {
+                    events.collect { ev ->
+                        if (ev.toolUses.isNotEmpty()) {
+                            toolUsesFromModel = ev.toolUses
                         }
-                        sentences.close()
-                        return@collect
-                    }
 
-                    if (ev.delta.isNotEmpty()) {
-                        firstClaudeDeltaNanos.compareAndSet(0L, SystemClock.elapsedRealtimeNanos())
+                        if (ev.isComplete) {
+                            assistantFullText.setLength(0)
+                            assistantFullText.append(ev.fullText)
+                            return@collect
+                        }
 
-                        assistantFullText.setLength(0)
-                        assistantFullText.append(ev.fullText)
+                        if (ev.delta.isNotEmpty()) {
+                            firstClaudeDeltaNanos.compareAndSet(0L, SystemClock.elapsedRealtimeNanos())
 
-                        val completed = sentenceChunker.push(ev.delta)
-                        for (s in completed) {
-                            sentences.trySend(s)
+                            assistantFullText.setLength(0)
+                            assistantFullText.append(ev.fullText)
+
+                            val completed = sentenceChunker.push(ev.delta)
+                            for (s in completed) {
+                                sentences.trySend(s)
+                            }
                         }
                     }
+                }
+
+                collectClaudeStream(
+                    claudeClient.streamMessage(
+                        message = transcript,
+                        conversationContext = context,
+                        anthropicApiKey = anthropicKey,
+                        systemPrompt = systemPrompt,
+                    ),
+                )
+
+                var pendingToolUses = toolUsesFromModel
+                var toolRounds = 0
+                val toolFlowStartNanos = if (pendingToolUses.isNotEmpty()) {
+                    SystemClock.elapsedRealtimeNanos()
+                } else {
+                    0L
+                }
+
+                while (pendingToolUses.isNotEmpty() && toolRounds < MAX_TOOL_ROUNDS_PER_TURN) {
+                    toolRounds++
+
+                    val toolExecutionStartNanos = SystemClock.elapsedRealtimeNanos()
+                    val toolResults = toolExecutor.executeForClaude(pendingToolUses)
+                    val toolExecutionMs = (SystemClock.elapsedRealtimeNanos() - toolExecutionStartNanos) / 1_000_000L
+                    LatencyTelemetry.record("tool_execution_ms", toolExecutionMs)
+                    LatencyTelemetry.record("tool_call_count", pendingToolUses.size.toLong())
+
+                    toolUsesFromModel = emptyList()
+
+                    val followupStartNanos = SystemClock.elapsedRealtimeNanos()
+                    collectClaudeStream(
+                        claudeClient.streamToolFollowup(
+                            originalUserMessage = transcript,
+                            conversationContext = context,
+                            toolUses = pendingToolUses,
+                            toolResults = toolResults,
+                            anthropicApiKey = anthropicKey,
+                            systemPrompt = systemPrompt,
+                        ),
+                    )
+                    val followupMs = (SystemClock.elapsedRealtimeNanos() - followupStartNanos) / 1_000_000L
+                    LatencyTelemetry.record("tool_followup_claude_ms", followupMs)
+
+                    pendingToolUses = toolUsesFromModel
+                }
+
+                if (toolRounds > 0 && toolFlowStartNanos > 0L) {
+                    val toolRoundTripMs = (SystemClock.elapsedRealtimeNanos() - toolFlowStartNanos) / 1_000_000L
+                    LatencyTelemetry.record("tool_roundtrip_ms", toolRoundTripMs)
+                    LatencyTelemetry.record("tool_rounds_per_turn", toolRounds.toLong())
+                }
+
+                if (pendingToolUses.isNotEmpty()) {
+                    Log.w(
+                        tag,
+                        "tool_round_limit_reached rounds=$toolRounds pending=${pendingToolUses.size} max=$MAX_TOOL_ROUNDS_PER_TURN",
+                    )
+                    toolUsesFromModel = pendingToolUses
                 }
 
                 // If the stream ended without explicit completion, still close sentence pipeline.
@@ -691,6 +860,16 @@ class VoiceLoopOrchestrator(
 
         val assistantText = assistantFullText.toString().trim()
 
+        if (assistantText.isBlank() && toolUsesFromModel.isNotEmpty()) {
+            val toolSummary = toolExecutor.executeAll(toolUsesFromModel).trim()
+            val spoken = if (toolSummary.isNotBlank()) toolSummary else "Done."
+            playAssistantText(
+                transcript = transcript,
+                assistantText = spoken,
+            )
+            return
+        }
+
         val turnEndNanos = SystemClock.elapsedRealtimeNanos()
         fun deltaMs(mark: AtomicLong): Long? {
             val v = mark.get()
@@ -712,9 +891,10 @@ class VoiceLoopOrchestrator(
         LatencyTelemetry.record("turn_total_ms", totalTurnMs)
 
         // Update rolling context.
-        conversationTurns.addLast(ConversationTurn(role = "user", content = transcript))
-        conversationTurns.addLast(ConversationTurn(role = "assistant", content = assistantText))
-        while (conversationTurns.size > 10) conversationTurns.removeFirst()
+        updateAndPersistConversationContext(
+            userTranscript = transcript,
+            assistantText = assistantText,
+        )
 
         // Let caller persist/log the turn.
         try {
@@ -733,6 +913,7 @@ class VoiceLoopOrchestrator(
 
         val openAiKey = cachedOpenAiApiKey
             ?: throw IllegalStateException("OpenAI API key not cached (did you call start()?)")
+        val assistantConfig = AssistantRuntimeSettings.load(assistantPrefs)
 
         val chunks = SentenceChunker().run {
             buildList {
@@ -754,6 +935,7 @@ class VoiceLoopOrchestrator(
                     text = chunk,
                     openAiApiKey = openAiKey,
                     scope = ttsScope,
+                    voice = assistantConfig.ttsVoice,
                 )
                 writerJobs.add(stream.job)
                 stream.job.invokeOnCompletion { t ->
@@ -777,7 +959,16 @@ class VoiceLoopOrchestrator(
                 }
             }
 
-            if (!firstQueued.isCompleted) return@coroutineScope
+            if (!firstQueued.isCompleted) {
+                if (assistantConfig.offlineFastTtsFallbackEnabled && ttsFailureCount > 0) {
+                    _state.value = State.Speaking(finalTranscript = transcript)
+                    val ok = offlineTtsSpeaker.speak(text)
+                    if (!ok) {
+                        throw IllegalStateException("Offline TextToSpeech fallback unavailable")
+                    }
+                }
+                return@coroutineScope
+            }
 
             playbackManager.awaitFirstPlaying()
             _state.value = State.Speaking(finalTranscript = transcript)
@@ -792,9 +983,10 @@ class VoiceLoopOrchestrator(
             ttsScope.cancel()
         }
 
-        conversationTurns.addLast(ConversationTurn(role = "user", content = transcript))
-        conversationTurns.addLast(ConversationTurn(role = "assistant", content = text))
-        while (conversationTurns.size > 10) conversationTurns.removeFirst()
+        updateAndPersistConversationContext(
+            userTranscript = transcript,
+            assistantText = text,
+        )
 
         try {
             onTurnCompleted?.invoke(transcript, text)
@@ -827,9 +1019,10 @@ class VoiceLoopOrchestrator(
             playbackManager.awaitPlaylistEnded()
         }
 
-        conversationTurns.addLast(ConversationTurn(role = "user", content = transcript))
-        conversationTurns.addLast(ConversationTurn(role = "assistant", content = text))
-        while (conversationTurns.size > 10) conversationTurns.removeFirst()
+        updateAndPersistConversationContext(
+            userTranscript = transcript,
+            assistantText = text,
+        )
 
         try {
             onTurnCompleted?.invoke(transcript, text)
@@ -876,6 +1069,126 @@ class VoiceLoopOrchestrator(
             is KeystoreResult.Error -> {
                 Log.w(tag, "Anthropic key refresh failed; continuing with cached key: ${anthropicResult.message}")
             }
+        }
+    }
+
+    private fun updateAndPersistConversationContext(
+        userTranscript: String,
+        assistantText: String,
+    ) {
+        val userText = userTranscript.trim()
+        val assistant = assistantText.trim()
+        if (userText.isBlank() || assistant.isBlank()) return
+
+        conversationTurns.addLast(ConversationTurn(role = "user", content = userText))
+        conversationTurns.addLast(ConversationTurn(role = "assistant", content = assistant))
+        while (conversationTurns.size > MAX_CONVERSATION_CONTEXT_TURNS) {
+            conversationTurns.removeFirst()
+        }
+
+        conversationContextStore.persistTurns(
+            turns = conversationTurns,
+            maxTurns = MAX_CONVERSATION_CONTEXT_TURNS,
+        )
+    }
+
+    private fun maybeWarmClaude(
+        anthropicApiKey: String,
+        systemPrompt: String,
+        force: Boolean = false,
+    ) {
+        if (anthropicApiKey.isBlank()) return
+
+        val now = SystemClock.elapsedRealtime()
+        if (!force && now - lastClaudeWarmupAtMs < CLAUDE_WARMUP_MIN_INTERVAL_MS) return
+        lastClaudeWarmupAtMs = now
+
+        scope.launch {
+            val start = SystemClock.elapsedRealtimeNanos()
+            val ok = claudeClient.warmup(
+                anthropicApiKey = anthropicApiKey,
+                systemPrompt = systemPrompt,
+            )
+            val ms = (SystemClock.elapsedRealtimeNanos() - start) / 1_000_000L
+            LatencyTelemetry.record("claude_warmup_ms", ms)
+            if (!ok) {
+                Log.d(tag, "Claude warmup request unsuccessful")
+            }
+        }
+    }
+
+    private fun buildSystemPrompt(config: AssistantRuntimeSettings.Config): String {
+        val personaInstruction = when (config.personality) {
+            AssistantRuntimeSettings.PERSONALITY_FORMAL ->
+                "Adopt a clear, formal, professional tone."
+
+            AssistantRuntimeSettings.PERSONALITY_PIRATE ->
+                "Use a playful pirate voice while staying concise and helpful."
+
+            else ->
+                "Use a casual, friendly conversational tone."
+        }
+
+        val contextualLine = if (config.proactiveContextEnabled) {
+            val now = Calendar.getInstance()
+            val day = now.getDisplayName(Calendar.DAY_OF_WEEK, Calendar.LONG, Locale.getDefault()).orEmpty()
+            val hour = now.get(Calendar.HOUR_OF_DAY)
+            val minute = now.get(Calendar.MINUTE)
+            val timezoneId = TimeZone.getDefault().id
+            val battery = currentBatteryPercent()?.toString() ?: "unknown"
+            val location = currentApproxLocationLabel() ?: "unknown"
+            "Current local context: day=$day time=${String.format(Locale.US, "%02d:%02d", hour, minute)} timezone=$timezoneId battery=${battery}% approx_location=$location."
+        } else {
+            ""
+        }
+
+        return buildString {
+            append("You are Jack, a voice assistant. Answer concisely because responses are read aloud. Use tools when needed for timers, messages, weather, calendar, media controls, or sharing the latest conversation. ")
+            append(personaInstruction)
+            if (contextualLine.isNotBlank()) {
+                append(' ')
+                append(contextualLine)
+            }
+        }.trim()
+    }
+
+    private fun currentBatteryPercent(): Int? {
+        return try {
+            val intent = appContext.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED)) ?: return null
+            val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+            val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
+            if (level < 0 || scale <= 0) return null
+            ((level * 100f) / scale.toFloat()).toInt().coerceIn(0, 100)
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun currentApproxLocationLabel(): String? {
+        val hasCoarse = ContextCompat.checkSelfPermission(
+            appContext,
+            android.Manifest.permission.ACCESS_COARSE_LOCATION,
+        ) == PackageManager.PERMISSION_GRANTED
+        val hasFine = ContextCompat.checkSelfPermission(
+            appContext,
+            android.Manifest.permission.ACCESS_FINE_LOCATION,
+        ) == PackageManager.PERMISSION_GRANTED
+
+        if (!hasCoarse && !hasFine) return null
+
+        return try {
+            val lm = appContext.getSystemService(Context.LOCATION_SERVICE) as LocationManager
+            val providers = lm.getProviders(true)
+            val best: Location? = providers
+                .mapNotNull { provider -> runCatching { lm.getLastKnownLocation(provider) }.getOrNull() }
+                .maxByOrNull { it.time }
+
+            if (best == null) return null
+            val lat = String.format(Locale.US, "%.2f", best.latitude)
+            val lon = String.format(Locale.US, "%.2f", best.longitude)
+            "$lat,$lon"
+        } catch (_: Throwable) {
+            null
         }
     }
 
