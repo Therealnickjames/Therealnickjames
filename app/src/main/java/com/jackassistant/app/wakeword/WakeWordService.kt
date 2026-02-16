@@ -344,9 +344,15 @@ class WakeWordService : Service() {
 
         serviceScope.launch {
             delay(WAKEWORD_PAUSE_AFTER_TRIGGER_MS)
-            if (!isRunning) {
+
+            while (!isRunning && JackStreamingService.isInteractionActive()) {
+                delay(3_000L)
+            }
+
+            if (!isRunning && !JackStreamingService.isInteractionActive()) {
                 startWakeWordDetection()
             }
+
             updateNotification("Listening for wake word...")
         }
     }

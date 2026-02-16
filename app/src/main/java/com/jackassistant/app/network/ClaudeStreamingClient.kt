@@ -113,17 +113,7 @@ class ClaudeStreamingClient(
             "messages" to messages,
         )
 
-        val body = gson.toJson(reqObj)
-            .toRequestBody("application/json".toMediaType())
-
-        val req = Request.Builder()
-            .url("https://api.anthropic.com/v1/messages")
-            .header("x-api-key", anthropicApiKey)
-            .header("anthropic-version", "2023-06-01")
-            .header("content-type", "application/json")
-            .header("accept", "text/event-stream")
-            .post(body)
-            .build()
+        val bodyJson = gson.toJson(reqObj)
 
         val messageId = messageIdGen.getAndIncrement()
         val full = StringBuilder()
@@ -183,6 +173,15 @@ class ClaudeStreamingClient(
 
             try {
                 var retryThisAttempt = false
+
+                val req = Request.Builder()
+                    .url("https://api.anthropic.com/v1/messages")
+                    .header("x-api-key", anthropicApiKey)
+                    .header("anthropic-version", "2023-06-01")
+                    .header("content-type", "application/json")
+                    .header("accept", "text/event-stream")
+                    .post(bodyJson.toRequestBody("application/json".toMediaType()))
+                    .build()
 
                 httpClient.newCall(req).execute().use { resp ->
                     if (!resp.isSuccessful) {

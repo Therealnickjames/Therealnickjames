@@ -51,6 +51,12 @@ class JackStreamingService : Service() {
         private const val EXTRA_WAKE_PROBABILITY = "extra_wake_probability"
         private const val EXTRA_WAKE_DETECTED_NANOS = "extra_wake_detected_nanos"
         private const val VOICE_SESSION_WINDOW_MS = 60_000L
+        private const val VOICE_SESSION_RECHECK_MS = 15_000L
+
+        @Volatile
+        private var interactionActive: Boolean = false
+
+        fun isInteractionActive(): Boolean = interactionActive
 
         fun start(context: Context) {
             val intent = Intent(context, JackStreamingService::class.java).apply {
@@ -90,6 +96,7 @@ class JackStreamingService : Service() {
     private var voiceStateJob: Job? = null
     private var pendingWakeDetectedNanos: Long = 0L
     private var awaitingWakeToListeningMetric: Boolean = false
+    private var lastNonListeningStateAtMs: Long = 0L
 
     override fun onCreate() {
         super.onCreate()
@@ -205,6 +212,17 @@ class JackStreamingService : Service() {
 
             voiceStateJob = serviceScope.launch {
                 voiceManager?.state?.collect { s ->
+                    when (s) {
+                        is VoiceInteractionManager.State.Thinking,
+                        is VoiceInteractionManager.State.Speaking,
+                        is VoiceInteractionManager.State.Error,
+                        VoiceInteractionManager.State.Idle -> {
+                            lastNonListeningStateAtMs = SystemClock.elapsedRealtime()
+                        }
+
+                        is VoiceInteractionManager.State.Listening -> Unit
+                    }
+
                     if (s is VoiceInteractionManager.State.Listening && awaitingWakeToListeningMetric) {
                         val detectedNanos = pendingWakeDetectedNanos
                         if (detectedNanos > 0L) {
@@ -232,6 +250,8 @@ class JackStreamingService : Service() {
         configureInteractionAudioSession()
 
         awaitingWakeToListeningMetric = pendingWakeDetectedNanos > 0L
+        interactionActive = true
+        lastNonListeningStateAtMs = SystemClock.elapsedRealtime()
 
         val manager = voiceManager ?: return
         manager.startVoiceLoop(activity = null)
@@ -243,12 +263,28 @@ class JackStreamingService : Service() {
         }
 
         voiceSessionJob = serviceScope.launch {
-            delay(VOICE_SESSION_WINDOW_MS)
-            stopVoiceSession()
+            while (true) {
+                delay(VOICE_SESSION_RECHECK_MS)
+
+                val currentState = voiceManager?.state?.value ?: break
+                val now = SystemClock.elapsedRealtime()
+                val elapsedSinceNonListening = now - lastNonListeningStateAtMs
+
+                val shouldStop =
+                    currentState is VoiceInteractionManager.State.Listening &&
+                        elapsedSinceNonListening >= VOICE_SESSION_WINDOW_MS
+
+                if (shouldStop) {
+                    stopVoiceSession()
+                    break
+                }
+            }
         }
     }
 
     private fun stopVoiceSession() {
+        interactionActive = false
+
         try {
             voiceManager?.stop()
         } catch (_: Throwable) {
