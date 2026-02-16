@@ -14,13 +14,16 @@ import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
 import androidx.core.app.NotificationCompat
-import com.jackassistant.app.JackApplication
 import com.jackassistant.app.MainActivity
 import com.jackassistant.app.R
 import com.jackassistant.app.audio.AudioFocusController
+import com.jackassistant.app.data.repository.MarkdownNoteStore
 import com.jackassistant.app.data.repository.NoteRepository
+import com.jackassistant.app.network.ConnectionManager
+import com.jackassistant.app.security.KeystoreManager
 import com.jackassistant.app.voice.LatencyTelemetry
 import com.jackassistant.app.voice.VoiceInteractionManager
+import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -29,6 +32,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
+import javax.inject.Inject
 
 /**
  * Week-1 foundation service:
@@ -36,6 +40,7 @@ import kotlinx.coroutines.launch
  * - Keeps the ConnectionManager alive (HTTP pool + OpenAI WS).
  * - Establishes a voice-communication audio session baseline.
  */
+@AndroidEntryPoint
 class JackStreamingService : Service() {
 
     companion object {
@@ -85,6 +90,11 @@ class JackStreamingService : Service() {
             context.startForegroundService(intent)
         }
     }
+
+    @Inject lateinit var connectionManager: ConnectionManager
+    @Inject lateinit var keystoreManager: KeystoreManager
+    @Inject lateinit var noteRepository: NoteRepository
+    @Inject lateinit var markdownNoteStore: MarkdownNoteStore
 
     private var wakeLock: PowerManager.WakeLock? = null
     private var audioFocus: AudioFocusController? = null
@@ -196,18 +206,16 @@ class JackStreamingService : Service() {
         startInForeground()
         acquireWakeLock()
 
-        val app = application as JackApplication
-        app.connectionManager.prewarm()
+        connectionManager.prewarm()
 
         if (voiceManager == null) {
-            val repository = NoteRepository(app.database.noteDao())
             voiceManager = VoiceInteractionManager(
                 appContext = applicationContext,
                 scope = serviceScope,
-                connectionManager = app.connectionManager,
-                keystoreManager = app.keystoreManager,
-                noteRepository = repository,
-                markdownNoteStore = app.markdownNoteStore,
+                connectionManager = connectionManager,
+                keystoreManager = keystoreManager,
+                noteRepository = noteRepository,
+                markdownNoteStore = markdownNoteStore,
             )
 
             voiceStateJob = serviceScope.launch {

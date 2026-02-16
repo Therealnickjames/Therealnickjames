@@ -4,32 +4,37 @@ import android.app.Application
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import com.jackassistant.app.JackApplication
 import com.jackassistant.app.audio.AudioLevelEvent
-import com.jackassistant.app.data.db.AppDatabase
 import com.jackassistant.app.data.db.NoteEntity
+import com.jackassistant.app.data.repository.MarkdownNoteStore
 import com.jackassistant.app.data.repository.NoteRepository
+import com.jackassistant.app.network.ConnectionManager
 import com.jackassistant.app.network.StreamingTokenEvent
+import com.jackassistant.app.security.KeystoreManager
 import com.jackassistant.app.voice.VoiceInteractionManager
+import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.stateIn
+import javax.inject.Inject
 
-class HomeViewModel(app: Application) : AndroidViewModel(app) {
-
-    private val db = AppDatabase.getDatabase(app.applicationContext)
-    private val noteRepository = NoteRepository(db.noteDao())
-
-    private val jackApp = (app as JackApplication)
+@HiltViewModel
+class HomeViewModel @Inject constructor(
+    application: Application,
+    private val noteRepository: NoteRepository,
+    private val connectionManager: ConnectionManager,
+    val keystoreManager: KeystoreManager,
+    private val markdownNoteStore: MarkdownNoteStore,
+) : AndroidViewModel(application) {
 
     private val voiceManager = VoiceInteractionManager(
-        appContext = app.applicationContext,
+        appContext = application.applicationContext,
         scope = viewModelScope,
-        connectionManager = jackApp.connectionManager,
-        keystoreManager = jackApp.keystoreManager,
+        connectionManager = connectionManager,
+        keystoreManager = keystoreManager,
         noteRepository = noteRepository,
-        markdownNoteStore = jackApp.markdownNoteStore,
+        markdownNoteStore = markdownNoteStore,
     )
 
     val voiceState: StateFlow<VoiceInteractionManager.State> = voiceManager.state

@@ -41,7 +41,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.hilt.navigation.compose.hiltViewModel
 import com.jackassistant.app.R
 import com.jackassistant.app.data.db.NoteEntity
 import org.json.JSONArray
@@ -52,7 +52,7 @@ import java.util.Locale
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun NotesScreen(
-    notesViewModel: NotesViewModel = viewModel(),
+    notesViewModel: NotesViewModel = hiltViewModel(),
 ) {
     val notes by notesViewModel.notes.collectAsState()
     val query by notesViewModel.searchQuery.collectAsState()

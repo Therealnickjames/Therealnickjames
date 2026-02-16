@@ -41,20 +41,21 @@ import com.jackassistant.app.wakeword.WakeCalibrationWizard
 import com.jackassistant.app.wakeword.WakeWordService
 import kotlinx.coroutines.launch
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.hilt.navigation.compose.hiltViewModel
 import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
 import java.util.Locale
 
 @Composable
-fun SettingsScreen() {
+fun SettingsScreen(
+    settingsViewModel: SettingsViewModel = hiltViewModel(),
+) {
     val context = LocalContext.current
     val activity = remember(context) { context.findFragmentActivity() }
-    val keystoreManager = remember { KeystoreManager(context) }
+    val keystoreManager = settingsViewModel.keystoreManager
     val coroutineScope = rememberCoroutineScope()
 
-    val userPrefs = remember {
-        context.getSharedPreferences("jack_user_settings", Context.MODE_PRIVATE)
-    }
+    val userPrefs = settingsViewModel.userPrefs
     val wakeCalibrationDefaults = remember { WakeWordCalibration.load(userPrefs) }
     // V0: biometric disabled — not properly implemented (CryptoObject binding missing)
     val requireBiometricForKeys = false

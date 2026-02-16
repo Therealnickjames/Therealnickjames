@@ -15,3 +15,8 @@ dependencyResolutionManagement {
 
 rootProject.name = "JackApp"
 include(":app")
+include(":core:security")
+include(":core:audio")
+include(":core:database")
+include(":core:network")
+include(":feature:voice")

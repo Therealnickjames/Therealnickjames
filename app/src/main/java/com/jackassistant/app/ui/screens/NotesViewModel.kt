@@ -1,11 +1,10 @@
 package com.jackassistant.app.ui.screens
 
-import android.app.Application
-import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import com.jackassistant.app.data.db.AppDatabase
 import com.jackassistant.app.data.db.NoteEntity
 import com.jackassistant.app.data.repository.NoteRepository
+import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -14,11 +13,12 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import javax.inject.Inject
 
-class NotesViewModel(app: Application) : AndroidViewModel(app) {
-
-    private val db = AppDatabase.getDatabase(app.applicationContext)
-    private val noteRepository = NoteRepository(db.noteDao())
+@HiltViewModel
+class NotesViewModel @Inject constructor(
+    private val noteRepository: NoteRepository,
+) : ViewModel() {
 
     private val _searchQuery = MutableStateFlow("")
     val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()

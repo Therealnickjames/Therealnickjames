@@ -49,13 +49,12 @@ import androidx.compose.ui.unit.dp
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
-import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.hilt.navigation.compose.hiltViewModel
 import com.jackassistant.app.R
 import com.jackassistant.app.audio.AudioLevelEvent
 import com.jackassistant.app.data.db.NoteEntity
 import com.jackassistant.app.network.StreamingTokenEvent
 import com.jackassistant.app.security.ApiServices
-import com.jackassistant.app.security.KeystoreManager
 import com.jackassistant.app.ui.components.StreamingTextBubble
 import com.jackassistant.app.ui.components.VoiceOrbWaveform
 import com.jackassistant.app.voice.VoiceInteractionManager
@@ -73,7 +72,7 @@ enum class AssistantStatus {
 
 @Composable
 fun HomeScreen(
-    homeViewModel: HomeViewModel = viewModel(),
+    homeViewModel: HomeViewModel = hiltViewModel(),
 ) {
     val voiceState by homeViewModel.voiceState.collectAsState()
     val recentNotes by homeViewModel.recentNotes.collectAsState()
@@ -89,7 +88,7 @@ fun HomeScreen(
     val context = LocalContext.current
     val activity = remember(context) { context.findActivity() }
     val fragmentActivity = activity as? FragmentActivity
-    val keystoreManager = remember { KeystoreManager(context) }
+    val keystoreManager = homeViewModel.keystoreManager
 
     var showRationaleDialog by remember { mutableStateOf(false) }
     var showSettingsDialog by remember { mutableStateOf(false) }

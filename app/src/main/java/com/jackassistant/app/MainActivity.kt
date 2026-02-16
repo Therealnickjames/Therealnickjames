@@ -18,7 +18,9 @@ import com.jackassistant.app.ui.theme.DarkBackground
 import com.jackassistant.app.ui.theme.DarkSurface
 import com.jackassistant.app.service.JackStreamingService
 import com.jackassistant.app.wakeword.WakeWordService
+import dagger.hilt.android.AndroidEntryPoint
 
+@AndroidEntryPoint
 class MainActivity : ComponentActivity() {
     
     companion object {

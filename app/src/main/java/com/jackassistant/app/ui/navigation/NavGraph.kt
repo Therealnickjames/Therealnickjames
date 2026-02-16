@@ -3,7 +3,7 @@ package com.jackassistant.app.ui.navigation
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.padding
+import androidx.compose.ui.draw.clip
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Notes
@@ -46,7 +46,7 @@ fun JackNavGraph() {
                     .padding(horizontal = 12.dp, vertical = 10.dp)
             ) {
                 NavigationBar(
-                    shape = MaterialTheme.shapes.large,
+                    modifier = Modifier.clip(MaterialTheme.shapes.large),
                     containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
                     tonalElevation = 0.dp,
                 ) {

@@ -4,6 +4,8 @@
 /.idea/
 /build/
 /app/build/
+/core/*/build/
+/feature/*/build/
 /captures
 .externalNativeBuild/
 .cxx/

@@ -22,7 +22,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.hilt.navigation.compose.hiltViewModel
 import com.jackassistant.app.R
 import com.jackassistant.app.data.db.NoteEntity
 import java.text.SimpleDateFormat
@@ -31,7 +31,7 @@ import java.util.Locale
 
 @Composable
 fun HistoryScreen(
-    historyViewModel: HistoryViewModel = viewModel(),
+    historyViewModel: HistoryViewModel = hiltViewModel(),
 ) {
     val conversations by historyViewModel.conversations.collectAsState()
 
